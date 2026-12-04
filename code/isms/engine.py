@@ -5,6 +5,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import accepted as acc
 from . import guide as guidemod
 from .items import can_fix
 from .runner import run_item, listed_paths, listed_services
@@ -27,6 +28,7 @@ class Engine:
         self.order = [it["id"] for it in items]
         self.strict = strict_trust
         self.snaps = SnapshotStore(self.data_dir, root_prefix=root_prefix)
+        self._acc = None            # 저장한 선택·수동 항목(처음 쓸 때 읽음)
 
     # ---------- 동시 실행 방지 ----------
     @contextmanager
@@ -45,12 +47,44 @@ class Engine:
         """조치·복구와 겹치지 않게 하는 잠금(자동 점검이 쓴다). 이미 작업 중이면 EngineBusy."""
         return self._lock()
 
+    # ---------- 저장한 선택·수동 항목 ----------
+    def accepted(self):
+        if self._acc is None:
+            self._acc = acc.load(self.data_dir) or {"saved": "", "items": {}}
+        return self._acc
+
+    def save_accepted(self, ids):
+        """ids 의 지금 상태를 저장한다(전체 덮어쓰기). 저장할 수 없는 항목(필수·양호 등)은 건너뛰고 (저장, 건너뜀) 을 돌려준다."""
+        entries, skipped = {}, []
+        with self._lock():
+            for iid in ids:
+                e = acc.entry_from_result(self, iid) if iid in acc.eligible_ids(self) else None
+                if e:
+                    entries[iid] = e
+                else:
+                    skipped.append(iid)
+            saved = acc.save(self.data_dir, entries)
+        self._acc = {"saved": saved, "items": entries}
+        audit(self.data_dir, "accepted_save", items=",".join(sorted(entries)))
+        return sorted(entries), skipped
+
+    def clear_accepted(self):
+        with self._lock():
+            acc.clear(self.data_dir)
+        self._acc = {"saved": "", "items": {}}
+
     # ---------- 점검 (읽기 전용) ----------
-    def check_one(self, iid):
+    def check_one(self, iid, use_accepted=True):
         it = self.items[iid]
         r = {k: it[k] for k in META_KEYS}
         run = run_item(it, "check", self.info, self.scripts_dir, self.strict)
         r.update(state=run["state"], evidence=run["evidence"], detail=run["detail"])
+        saved = self.accepted() if use_accepted else None
+        v = acc.verdict(saved["items"].get(iid), run["state"], run["evidence"], run["detail"]) if saved else None
+        if v == "same":        # 저장해 둔 그대로 → 양호(저장). 원래 판정은 raw_state 에 남긴다
+            r.update(state="GOOD", raw_state=run["state"], accepted=True)
+        elif v == "changed":   # 저장 당시와 달라짐 → 원래 판정 그대로 두고 표시만 한다
+            r.update(accepted_changed=True, evidence=f"저장 당시와 달라짐 · {run['evidence']}")
         ok, why = can_fix(it, self.info)
         r["fixable"] = ok
         if not ok and it["type"] != "guide":
@@ -154,6 +188,8 @@ class Engine:
                 cur = self.check_one(iid)
                 if not ok:
                     cur.update(fix_state="BLOCKED", fix_note=why)
+                elif cur.get("accepted"):
+                    cur.update(fix_state="SKIP", fix_note="저장해 둔 선택·수동 항목이라 조치하지 않음 (저장 목록에서 빼면 조치할 수 있음)")
                 elif cur["state"] != "VULN":
                     cur.update(fix_state="SKIP", fix_note="이미 취약 상태가 아니어서 건너뜀")
                 else:
@@ -175,7 +211,7 @@ class Engine:
                     progress(n, len(targets), iid)
                 it = self.items[iid]
                 run = run_item(it, "apply", self.info, self.scripts_dir, self.strict)
-                after = self.check_one(iid)
+                after = self.check_one(iid, use_accepted=False)
                 after["snapshot"] = sid
                 if run["state"] in ("GOOD", "NA") and after["state"] == "GOOD":
                     after.update(fix_state="FIXED", fix_note=run["evidence"])
@@ -186,7 +222,7 @@ class Engine:
                     rb = self.snaps.restore(sid, only_items=[iid])
                     note = f"조치 실패: {run['evidence'] or after['evidence']}"
                     note += " → 자동 원복함" if not rb["fail"] else f" → 자동 원복 일부 실패({len(rb['fail'])}건)"
-                    after = self.check_one(iid)
+                    after = self.check_one(iid, use_accepted=False)
                     after.update(fix_state="FAILED", fix_note=note, snapshot=sid)
                 audit(self.data_dir, "apply", item=iid, result=after["fix_state"], snapshot=sid)
                 results[iid] = after
@@ -203,7 +239,7 @@ class Engine:
         for r in after:
             if r.get("fix_state") not in ("FIXED", "FAILED"):
                 continue
-            new = self.check_one(r["id"])
+            new = self.check_one(r["id"], use_accepted=False)
             keep = {k: r.get(k) for k in ("fix_state", "fix_note", "snapshot") if r.get(k) is not None}
             r.update(new)
             r.update(keep)

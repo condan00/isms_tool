@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from tkinter import ttk
 import textwrap
 import time
 from pathlib import Path
@@ -149,6 +150,26 @@ def main(outdir):
     assert "ac_run" not in app.s and _ac.load_baseline(eng.data_dir)["source"] == "fix"
     assert "조치(" in (tmp / "isms-autocheck" / "history.txt").read_text(encoding="utf-8")
     shot("17_autocheck_fixed")
+    # 선택·수동 항목 저장: 화면 → 항목 체크 → 저장 → 점검에서 양호(저장)
+    from isms import accepted as _acc
+
+    def walk(w):
+        yield w
+        for c in w.winfo_children():
+            yield from walk(c)
+    app.start_accept(); pump(until=lambda: "상태 확인" not in app.crumb.cget("text") and not app.busy)
+    assert app.crumb.cget("text").endswith("선택·수동 항목 저장"), app.crumb.cget("text")
+    shot("18_accept")
+    tree = next(w for w in walk(app.body) if isinstance(w, gui.CheckTree))
+    assert set(tree.checked) >= {"U-05"} and "U-01" not in tree.checked                 # 필수(O) 항목은 후보가 아니다
+    tree.set_where(lambda i: i == "U-05")
+    next(w for w in walk(app.body) if isinstance(w, ttk.Button) and w.cget("text") == "저장 →").invoke()
+    assert set(eng.accepted()["items"]) == {"U-05"} and eng.check_one("U-05")["state"] == "GOOD"
+    app.start_accept(); pump(until=lambda: "상태 확인" not in app.crumb.cget("text") and not app.busy)   # 이미 저장됨 → 덮어쓸지 묻는 팝업(자동 예)
+    tree = next(w for w in walk(app.body) if isinstance(w, gui.CheckTree))
+    assert tree.checked["U-05"], "저장해 둔 항목은 미리 체크되어 있어야 한다"
+    shot("19_accept_again")
+    app.show_results(readonly=True, results=eng.scan(), back=app.show_autocheck, header="저장 반영"); shot("20_results_saved")
     # Esc = 뒤로/취소
     app.show_fix_select(); app.root.event_generate("<Escape>"); pump(0.3)
     assert "3. 결과" in app.crumb.cget("text"), app.crumb.cget("text")

@@ -77,6 +77,8 @@ def state_text(r, use_fix=False):
     """결과 한 건의 판정 표시. 자동 조치 대상이 아닌 항목(가이드 전용)이 취약이면 '취약 (수동점검 필요)' 로 표시한다."""
     st = (r.get("fix_state") if use_fix and r.get("fix_state") else r["state"])
     txt = t("st_" + st) if ("st_" + st) in MESSAGES["ko"] else st
+    if st == "GOOD" and r.get("accepted") and not (use_fix and r.get("fix_state")):
+        return "양호(저장)"        # 사용자가 저장해 둔 선택·수동 항목이 저장 당시 그대로임
     if st == "VULN" and r.get("type") == "guide":
         txt += MANUAL_FIX_SUFFIX
     return txt

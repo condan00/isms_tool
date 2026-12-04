@@ -10,7 +10,7 @@ from . import guide as guidemod
 from .engine import EngineBusy
 from .items import filter_items
 from .messages import t, state_text
-from . import autocheck, guidefiles, history
+from . import accepted, autocheck, guidefiles, history
 from .report import REPORTERS, build_report, save_run
 from .util import run_stamp, restart_notices
 
@@ -302,9 +302,46 @@ def _ac_show_run(engine, run):
     for r in run["results"]:
         if r["cat"] in ("GOOD", "NA"):
             continue
-        tb.add_row(r["severity"], r["id"], r["title"], f"[{AC_STYLE[r['cat']]}]{autocheck.CAT_LABEL[r['cat']]}[/]", (r.get("evidence") or "")[:60])
+        tb.add_row(r["severity"], r["id"], r["title"], f"[{AC_STYLE[r['cat']]}]{autocheck.cat_text(r)}[/]", (r.get("evidence") or "")[:60])
     console.print(tb)
+    n_saved = sum(1 for r in run["results"] if r.get("accepted"))
+    n_chg = sum(1 for r in run["results"] if r.get("changed"))
+    if n_saved or n_chg:
+        console.print(f"저장해 둔 선택·수동 항목: 그대로 {n_saved}개 (양호로 처리) · 저장 당시와 달라진 항목 {n_chg}개 (위 표에 취약으로 표시)")
     console.print(f"가이드: {run['dir']}/guide/")
+
+
+def accept_flow(engine):
+    """선택(?)·수동 항목 저장. 마지막 저장 시각을 보여 주고 덮어쓸지 Y/N 으로 묻는다 → 항목을 체크해서 저장."""
+    saved = engine.accepted()
+    n = len(saved["items"])
+    console.print("\n[bold]선택·수동 항목 저장[/bold]")
+    console.print("사용자가 일부러 바꾸었거나 적용하지 않은 선택(?)·수동(X) 항목을 지금 상태로 저장합니다.\n"
+                  "저장한 항목은 자동 점검·직접 점검에서 저장 당시와 같으면 '양호(저장)', 기준을 벗어난 값이 새로 생기면 다시 취약으로 표시합니다.")
+    if n:
+        console.print(f"마지막 저장: [bold]{accepted.when_text(saved['saved'])}[/bold]  ({n}개: {', '.join(sorted(saved['items']))})")
+        if not questionary.confirm("저장된 설정을 덮어쓸까요? (Y: 새로 고름 / N: 그대로 두기)", default=False).ask():
+            console.print("저장된 설정을 그대로 두었습니다.")
+            return
+    else:
+        console.print("저장된 설정이 아직 없습니다. 새로 저장합니다.")
+    with Progress(TextColumn("{task.description}"), BarColumn(), TextColumn("{task.completed}/{task.total}"),
+                  TimeElapsedColumn(), console=console) as prog:
+        task = prog.add_task("현재 상태 확인", total=len(accepted.eligible_ids(engine)))
+        cands = accepted.candidates(engine, progress=lambda i, tot, iid: prog.update(task, completed=i - 1, description=f"확인 중 {iid}"))
+    if not cands:
+        console.print("저장할 수 있는 항목(취약·수동점검 상태의 선택/수동 항목)이 없습니다.")
+        return
+    picks = questionary.checkbox("저장할 항목을 고르세요 (스페이스: 선택, a: 전체, 엔터: 확인)", choices=[
+        questionary.Choice(f"{c['id']:5} [{c['kind']}] {c['title']}  — {(c['evidence'] or '')[:40]}", value=c["id"], checked=c["checked"])
+        for c in cands]).ask()
+    if picks is None:
+        console.print("취소했습니다.")
+        return
+    if not picks and n and not questionary.confirm("선택한 항목이 없습니다. 저장된 설정을 모두 지울까요?", default=False).ask():
+        return
+    ids, skipped = engine.save_accepted(picks)
+    console.print(f"저장했습니다: {len(ids)}개" + (f" ({', '.join(ids)})" if ids else "") + (f" · 저장하지 못한 항목 {', '.join(skipped)}" if skipped else ""))
 
 
 def autocheck_flow(engine, info):
@@ -316,6 +353,7 @@ def autocheck_flow(engine, info):
         act = questionary.select("무엇을 할까요?", choices=[
             _choice("주기를 정하고 자동 점검 켜기 / 바꾸기", "enable"),
             *([_choice("자동 점검 끄기", "disable")] if s["enabled"] else []),
+            _choice("선택·수동 항목 저장 (일부러 적용하지 않은 항목)", "accept"),
             _choice("지금 한 번 점검하기", "now"), _choice("점검 결과 보기 · 조치", "view"),
             _choice("이력 보기 (history.txt)", "hist"), _back("← 처음으로")]).ask()
         if act in (None, BACK):
@@ -334,6 +372,8 @@ def autocheck_flow(engine, info):
             elif act == "disable":
                 autocheck.disable(engine.data_dir)
                 console.print("자동 점검을 껐습니다. 기존 결과는 남겨 둡니다.")
+            elif act == "accept":
+                accept_flow(engine)
             elif act == "now":
                 with Progress(TextColumn("{task.description}"), BarColumn(), TextColumn("{task.completed}/{task.total}"),
                               TimeElapsedColumn(), console=console) as prog:

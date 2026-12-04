@@ -11,7 +11,7 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
-from . import autocheck, guidefiles, history
+from . import accepted, autocheck, guidefiles, history
 from .engine import EngineBusy
 from .messages import t, state_text
 from .report import REPORTERS, build_report, save_run
@@ -455,7 +455,7 @@ class App:
                 shown, tag = state_text(r, use_fix=True), fs
             else:
                 c = self._cat(r)
-                shown, tag = CAT_LABEL[c], "cat_" + c
+                shown, tag = ("양호(저장)" if r.get("accepted") else CAT_LABEL[c]), "cat_" + c
             tv.insert("", "end", iid=r["id"], values=(r["severity"], r["id"], r["title"], shown, (r.get("evidence") or "")[:90]),
                       tags=(tag,))
             index[r["id"]] = r
@@ -866,7 +866,8 @@ class App:
         btns = ttk.Frame(page, style="Body.TFrame")
         btns.pack(fill="x", pady=(0, 8))
         for text, fn, style in (("켜기 / 주기 바꾸기", enable, "Primary.TButton"), ("끄기", disable, "TButton"),
-                                ("지금 점검", now, "TButton"), ("이력 보기", hist, "TButton")):
+                                ("지금 점검", now, "TButton"), ("이력 보기", hist, "TButton"),
+                                ("선택·수동 항목 저장", self.start_accept, "TButton")):
             ttk.Button(btns, text=text, command=fn, style=style).pack(side="left", padx=(0, 8))
         ttk.Label(page, text="저장된 자동 점검 결과 (두 번 누르면 열립니다)", style="Muted.TLabel").pack(anchor="w", pady=(6, 2))
         runs = autocheck.list_runs()
@@ -894,6 +895,67 @@ class App:
                 self.error_box("열 수 없음", str(e))
         tv.bind("<Double-1>", open_sel)
         self.footer(page, left=[("← 처음으로", self.show_home)], right=[("결과 열기 →", open_sel, "primary")])
+
+    # ---------------------------------------------------------------- 선택·수동 항목 저장
+    def start_accept(self):
+        """마지막 저장 시각을 팝업으로 보여 주고 덮어쓸지 묻는다 → 현재 상태를 확인한 뒤 항목 선택 화면."""
+        eng = self.engine
+        saved = eng.accepted()
+        if saved["items"]:
+            if not self.ask("선택·수동 항목 저장",
+                            f"마지막 저장: {accepted.when_text(saved['saved'])}   ({len(saved['items'])}개)\n"
+                            f"저장된 항목: {', '.join(sorted(saved['items']))}\n\n저장된 설정을 덮어쓸까요?\n(아니오를 누르면 그대로 둡니다)"):
+                return
+        page = self.clear("주기 자동 점검 › 선택·수동 항목 저장 › 상태 확인", escape=self.show_autocheck)
+        self.title(page, "선택·수동 항목의 현재 상태를 확인합니다", "점검만 하며 시스템은 바꾸지 않습니다.")
+        total = len(accepted.eligible_ids(eng))
+        bar = ttk.Progressbar(page, maximum=total, mode="determinate")
+        bar.pack(fill="x", pady=(8, 6))
+        lbl = ttk.Label(page, text="시작하는 중…", style="Muted.TLabel")
+        lbl.pack(anchor="w")
+        self.on_progress = lambda n, tot, iid: (bar.configure(value=n - 1), lbl.configure(text=f"{n} / {tot}   {iid}  {eng.items[iid]['title']}"))
+        self.footer(page, left=[("중단하고 돌아가기 (취소)", lambda: (self.stop.set(), lbl.configure(text="현재 항목까지만 마치고 중단합니다…")))])
+        self.run_bg(lambda p: accepted.candidates(eng, progress=p), self.show_accept,
+                    lambda e: (self.error_box("상태 확인 실패", str(e)) if e else None, self.show_autocheck()))
+
+    def show_accept(self, cands):
+        eng = self.engine
+        page = self.clear("주기 자동 점검 › 선택·수동 항목 저장", escape=self.show_autocheck)
+        self.title(page, "저장할 항목을 고르세요",
+                   "일부러 바꾸었거나 적용하지 않은 선택(?)·수동(X) 항목을 체크하세요. 저장한 항목은 점검에서 저장 당시와 같으면 ‘양호(저장)’, "
+                   "기준을 벗어난 값이 새로 생기면 다시 취약으로 표시하고 조치 대상에서도 빠집니다. 필수(O) 항목은 저장할 수 없습니다.")
+        if not cands:
+            ttk.Label(page, text="저장할 수 있는 항목(취약·수동점검 상태의 선택/수동 항목)이 없습니다.", style="Muted.TLabel").pack(anchor="w", pady=8)
+            self.footer(page, left=[("← 돌아가기", self.show_autocheck)])
+            return
+        bar = ttk.Frame(page, style="Body.TFrame")
+        bar.pack(fill="x", pady=(0, 6))
+        cnt = ttk.Label(bar, text="", style="Muted.TLabel")
+        tree = CheckTree(page, columns=("kind", "state"), widths=(70, 90), headings=("구분", "현재 판정"), height=15,
+                         on_change=lambda: cnt.configure(text=f"선택 {len(tree.selected())} / {tree.total()}개"))
+        for c in cands:
+            tree.add_item(c["id"], f"{c['id']}  {c['title']}", values=(c["kind"], t("st_" + c["state"])), checked=c["checked"])
+        for text, fn in (("전체 선택", lambda: tree.set_where(lambda _i: True)), ("전체 해제", lambda: tree.set_where(lambda _i: False))):
+            ttk.Button(bar, text=text, command=fn).pack(side="left", padx=(0, 6))
+        cnt.pack(side="right")
+        tree.pack(fill="both", expand=True)
+        tree.on_change()
+        index = {c["id"]: c for c in cands}
+        tree.on_open = lambda i: self.info_box(i, f"{index[i]['title']}\n\n근거: {index[i]['evidence']}")
+
+        def save():
+            pick = tree.selected()
+            if not pick and eng.accepted()["items"] and not self.ask("저장 항목 비우기", "선택한 항목이 없습니다. 저장된 설정을 모두 지울까요?"):
+                return
+            try:
+                ids, skipped = eng.save_accepted(pick)
+            except Exception as e:
+                self.error_box("저장하지 못했습니다", str(e))
+                return
+            self.info_box("저장 완료", f"{len(ids)}개 항목을 저장했습니다." + (f"\n저장하지 못한 항목: {', '.join(skipped)}" if skipped else "")
+                          + "\n이후 자동 점검과 직접 점검에서 이 항목들은 저장 당시와 같으면 양호(저장)로 표시됩니다.")
+            self.show_autocheck()
+        self.footer(page, left=[("← 취소", self.show_autocheck)], right=[("저장 →", save, "primary")])
 
     def show_autocheck_run(self, run):
         """자동 점검 결과 한 건: 결과 표 + 변경 보고서 + (원하면) 항목을 골라 조치."""

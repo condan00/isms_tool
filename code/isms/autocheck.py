@@ -52,8 +52,14 @@ def compact(engine, results):
         rows.append({"id": r["id"], "title": r["title"], "category": r.get("category", ""),
                      "severity": r["severity"], "type": r["type"], "state": r["state"],
                      "evidence": mask_text(r.get("evidence", "")), "fixable": bool(r.get("fixable")),
-                     "cat": category(engine, r)})
+                     "cat": category(engine, r), "accepted": bool(r.get("accepted")),
+                     "changed": bool(r.get("accepted_changed"))})
     return rows
+
+
+def cat_text(r):
+    """표시용 분류 이름. 저장해 둔 선택·수동 항목이 그대로면 '양호(저장)'."""
+    return "양호(저장)" if r.get("accepted") else CAT_LABEL[r["cat"]]
 
 
 def count_cats(rows):
@@ -68,9 +74,11 @@ def vuln_ids(rows):
 
 
 # ------------------------------------------------------------------ history.txt
-def history_text(when, counts, ids):
+def history_text(when, counts, ids, saved=0, changed=0):
+    good = f"양호 {counts['GOOD']}" + (f"(저장 {saved})" if saved else "")
     return (f"[{when:%Y-%m-%d %H:%M}] 취약(필수) {counts['REQ']} · 취약(선택) {counts['OPT']}"
-            f" · 수동점검 {counts['MAN']} · 양호 {counts['GOOD']}\n"
+            f" · 수동점검 {counts['MAN']} · {good}"
+            + (f" · 저장과 달라짐 {changed}" if changed else "") + "\n"
             f"  취약항목: {', '.join(ids) if ids else '없음'}\n")
 
 
@@ -130,10 +138,12 @@ def compare(prev_states, rows):
     return out
 
 
-def report_text(stamp, when, host, counts, base, changes):
+def report_text(stamp, when, host, counts, base, changes, saved=0, changed=0):
     src = {"autocheck": "이전 자동 점검", "fix": "자동 점검 결과에서 실행한 조치 후 상태"}.get((base or {}).get("source"), "")
     lines = [f"ISMS 자동 점검 변경 보고  {stamp}", f"점검 시각: {when:%Y-%m-%d %H:%M}   호스트: {host}",
-             "요약: " + " · ".join(f"{CAT_LABEL[k]} {counts[k]}" for k in ("REQ", "OPT", "MAN", "GOOD")), ""]
+             "요약: " + " · ".join(f"{CAT_LABEL[k]} {counts[k]}" for k in ("REQ", "OPT", "MAN", "GOOD"))
+             + (f" (양호 중 저장한 선택·수동 항목 {saved}개)" if saved else "")
+             + (f" · 저장 당시와 달라진 항목 {changed}개" if changed else ""), ""]
     if not base:
         lines.append("비교 기준: 없음 (첫 자동 점검이라 비교할 이전 결과가 없습니다)")
     else:
@@ -180,13 +190,14 @@ def run_autocheck(engine, base=None, stamp=None, now=None, ids=None, progress=No
     host = engine.info.get("hostname") or ""
     prev = load_baseline(engine.data_dir)
     changes = compare(prev["states"], rows) if prev else []
-    rep = report_text(d.name, now, host, counts, prev, changes)
+    n_saved, n_changed = sum(1 for r in rows if r["accepted"]), sum(1 for r in rows if r["changed"])
+    rep = report_text(d.name, now, host, counts, prev, changes, n_saved, n_changed)
     payload = {"schema": 1, "kind": "autocheck", "generated": now.isoformat(timespec="seconds"),
                "host": {k: engine.info.get(k) for k in ("hostname", "os_name", "os_key")},
-               "counts": counts, "changes": len(changes), "results": rows}
+               "counts": counts, "changes": len(changes), "saved": n_saved, "saved_changed": n_changed, "results": rows}
     write_files(d, {"results.json": json.dumps(payload, ensure_ascii=False, indent=1), "report.txt": rep})
     gdir, gfiles = guidefiles.write_guides_into(results, engine.items, d / "guide")
-    hist = append_history(d.parent, history_text(now, counts, vuln_ids(rows)))
+    hist = append_history(d.parent, history_text(now, counts, vuln_ids(rows), n_saved, n_changed))
     save_baseline(engine.data_dir, {r["id"]: r["state"] for r in rows}, "autocheck", d.name)
     audit(engine.data_dir, "autocheck", run=d.name, vuln=len(vuln_ids(rows)))
     return {"dir": d, "name": d.name, "rows": rows, "counts": counts, "changes": changes, "report": rep,
@@ -238,6 +249,8 @@ def load_run(path):
     for r in rows:
         r.setdefault("evidence", "")
         r.setdefault("fixable", False)
+        r.setdefault("accepted", False)
+        r.setdefault("changed", False)
     d.setdefault("generated", "")
     d["dir"] = str(p.parent)
     d["name"] = p.parent.name

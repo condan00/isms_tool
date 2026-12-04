@@ -22,7 +22,7 @@ from isms import guidefiles
 from isms.report import REPORTERS, build_report, save_run, SCOPES
 from isms.runner import script_path
 from isms.util import default_report_dir
-from isms import autocheck
+from isms import accepted, autocheck
 
 RISKY = {"U-01", "U-02", "U-03", "U-06", "U-08"}
 DEFAULT_DATA = "/var/lib/isms-tool"
@@ -58,6 +58,10 @@ def parse_args(argv):
     g.add_argument("--autocheck-history", action="store_true", help="isms-autocheck/history.txt 출력")
     g.add_argument("--autocheck-list", action="store_true", help="저장된 자동 점검 결과 목록")
     g.add_argument("--autocheck-show", nargs="?", const="latest", metavar="NAME", help="자동 점검 결과 보기(기본: 가장 최근)")
+    g.add_argument("--autocheck-accept", nargs="?", const="", metavar="IDS",
+                   help="선택(?)·수동(X) 항목 저장. 항목 코드를 주면 그 항목을 지금 상태로 저장(--yes 필요), 없으면 터미널에서 고르기")
+    g.add_argument("--autocheck-accept-show", action="store_true", help="저장해 둔 선택·수동 항목과 마지막 저장 시각 보기")
+    g.add_argument("--autocheck-accept-clear", action="store_true", help="저장해 둔 선택·수동 항목 모두 지우기 (--yes 필요)")
     g.add_argument("--show-all", action="store_true", help="--autocheck-show 에서 양호 항목까지 모두 표시")
     g.add_argument("--autocheck-fix", nargs="?", const="latest", metavar="NAME",
                    help="자동 점검 결과에서 조치(기본: 가장 최근). --ids 또는 --fix-scope 와 --yes 필요")
@@ -172,6 +176,43 @@ def autocheck_cmd(args, info, engine):
         print(f"결과 위치: {Path(autocheck.autocheck_bases()[0])}  (history.txt, 날짜별 폴더)")
         print("지금 한 번 확인하려면: --autocheck-run --force")
         return 0
+    if args.autocheck_accept_show:
+        sv = engine.accepted()
+        if not sv["items"]:
+            print("저장해 둔 선택·수동 항목이 없습니다.")
+        else:
+            print(f"마지막 저장: {accepted.when_text(sv['saved'])}  ({len(sv['items'])}개)")
+            for iid, e in sorted(sv["items"].items()):
+                print(f"{iid:6} [{accepted.kind_of(engine, iid)}] {e.get('title', '')}")
+        return 0
+    if args.autocheck_accept_clear:
+        if not args.yes:
+            print("--autocheck-accept-clear 는 --yes 와 함께 써야 합니다.", file=sys.stderr)
+            return 2
+        engine.clear_accepted()
+        print("저장해 둔 선택·수동 항목을 모두 지웠습니다.")
+        return 0
+    if args.autocheck_accept is not None:
+        if not args.autocheck_accept:
+            if not sys.stdin.isatty():
+                print("항목 코드를 함께 주세요. 예: --autocheck-accept U-05,U-13 --yes", file=sys.stderr)
+                return 2
+            from isms import tui
+            tui.accept_flow(engine)
+            return 0
+        if not args.yes:
+            print("--autocheck-accept 는 --yes 와 함께 써야 합니다. (저장된 설정을 덮어씁니다)", file=sys.stderr)
+            return 2
+        ids = [i for i in args.autocheck_accept.split(",") if i]
+        bad = [i for i in ids if i not in engine.items]
+        if bad:
+            print(f"알 수 없는 항목 코드: {','.join(bad)}", file=sys.stderr)
+            return 2
+        saved, skipped = engine.save_accepted(ids)
+        print(f"저장했습니다: {len(saved)}개 {','.join(saved)}")
+        if skipped:
+            print(f"저장하지 못한 항목(필수 항목이거나 지금 양호/해당없음): {','.join(skipped)}", file=sys.stderr)
+        return 0
     if args.autocheck_disable:
         ac.disable(args.data_dir)
         print("자동 점검을 껐습니다. 기존 결과는 그대로 남겨 둡니다.")
@@ -217,7 +258,7 @@ def autocheck_cmd(args, info, engine):
         print(f"{run['name']}  취약(필수) {c.get('REQ', 0)} · 취약(선택) {c.get('OPT', 0)} · 수동점검 {c.get('MAN', 0)} · 양호 {c.get('GOOD', 0)}")
         for r in run["results"]:
             if args.show_all or r["cat"] not in ("GOOD", "NA"):
-                print(f"{r['id']:6} {ac.CAT_LABEL[r['cat']]:10} {r['title']}")
+                print(f"{r['id']:6} {ac.cat_text(r):10} {r['title']}")
         print(f"보고서: {run['dir']}/report.txt   가이드: {run['dir']}/guide/")
         return 0
     if args.autocheck_fix:

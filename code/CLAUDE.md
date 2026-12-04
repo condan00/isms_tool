@@ -18,6 +18,7 @@ isms/snapshot.py         날짜별 스냅샷 생성·복구 (해시 검증)
 isms/guide.py            조치 권고 가이드 생성
 isms/report.py           JSON 원본 → HTML/TXT/CSV/XLSX 변환, isms-report/<yy-mm-dd_hh-mm>/ 저장(save_run)
 isms/guidefiles.py       스크립트로 처리 안 된 항목의 가이드 → isms-guid/<yy-mm-dd_hh-mm>/U-XX_(제목)_guid.txt
+isms/accepted.py         선택(?)·수동(X) 항목 저장(data_dir/accepted.json, 점검 결과 해시). Engine.check_one(use_accepted=True)가 저장과 같으면 state=GOOD+accepted, 다르면 accepted_changed 표시. 필수(O)는 저장 불가. apply/recheck 는 저장을 무시한다
 isms/autocheck.py        주기(7/15/30/90일) 자동 점검: 점검만 한다. isms-autocheck/history.txt + <시각>/{results.json,report.txt,guide/}. 비교 기준(baseline)=가장 최근 자동 점검 또는 그 결과에서 실행한 조치 후 상태
 isms/tui.py              questionary + rich 체크박스 UI (엔진을 호출만 한다)
 isms/messages.py         화면 문구는 전부 여기 (코드에 한글 문구를 직접 쓰지 않는다)
