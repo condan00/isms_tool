@@ -6,10 +6,12 @@ import os
 import queue
 import threading
 import tkinter as tk
+from datetime import datetime
+from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
-from . import guidefiles, history
+from . import autocheck, guidefiles, history
 from .engine import EngineBusy
 from .messages import t, state_text
 from .report import REPORTERS, build_report, save_run
@@ -335,14 +337,16 @@ class App:
         grid.pack(fill="x")
         cards = (("1. 점검 및 조치", "항목을 골라 점검하고, 취약한 항목을 선택해 조치합니다. 조치 후에는 자동으로 재점검합니다.", self.show_select),
                  ("2. 이전 점검 결과 보기", "마지막 점검 결과와 저장해 둔 결과를 다시 봅니다.", self.show_history),
-                 ("3. 스냅샷으로 복구", "조치 전에 자동 저장한 스냅샷에서 항목별로 되돌립니다.", self.show_restore_list))
+                 ("3. 스냅샷으로 복구", "조치 전에 자동 저장한 스냅샷에서 항목별로 되돌립니다.", self.show_restore_list),
+                 ("4. 주기 자동 점검", "7·15·30·90일 주기로 점검만 자동 실행하고, 결과에서 고른 항목만 조치합니다.", self.show_autocheck))
         for i, (head, desc, cmd) in enumerate(cards):
             card = ttk.Frame(grid, style="Card.TFrame")
             card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 12, 0))
             grid.columnconfigure(i, weight=1, uniform="c")
+            card.grid_configure(sticky="nsew")           # 카드 높이를 같게 맞추고, 시작 버튼은 항상 카드 좌측 맨 아래에 둔다
+            ttk.Button(card, text="시작", style="Primary.TButton", command=cmd).pack(side="bottom", anchor="w", padx=16, pady=16)
             ttk.Label(card, text=head, style="CardTitle.TLabel", font=(self.font[0], 13, "bold")).pack(anchor="w", padx=16, pady=(16, 4))
-            ttk.Label(card, text=desc, style="CardMuted.TLabel", wraplength=300, justify="left").pack(anchor="w", padx=16)
-            ttk.Button(card, text="시작", style="Primary.TButton", command=cmd).pack(anchor="w", padx=16, pady=16)
+            ttk.Label(card, text=desc, style="CardMuted.TLabel", wraplength=205, justify="left").pack(anchor="w", padx=16)
         self.footer(page, right=[("종료", self._quit)])
 
     # ---------------------------------------------------------------- 2. 점검 항목 선택
@@ -386,6 +390,7 @@ class App:
 
     # ---------------------------------------------------------------- 3. 점검 진행
     def start_scan(self, ids):
+        self.s.pop("ac_run", None)                      # 자동 점검 결과에서 시작한 조치가 아니다
         page = self.clear("점검 및 조치 › 2. 점검 중")
         self.title(page, "점검 중입니다", "항목마다 스크립트를 실행해 현재 상태를 읽습니다. 시스템은 바꾸지 않습니다.")
         bar = ttk.Progressbar(page, maximum=len(ids), mode="determinate")
@@ -497,7 +502,7 @@ class App:
                 tk.Label(row, text=f"  {CAT_LABEL[k]} {counts[k]}  ", bg=CAT_COLOR[k], fg="#ffffff", font=self.font_b).pack(side="left", padx=(0, 6))
         return row
 
-    def show_results(self, readonly=False, results=None, back=None, header=""):
+    def show_results(self, readonly=False, results=None, back=None, header="", extra_right=()):
         """점검(또는 조치 후) 결과 표. readonly 는 이전 결과 보기용(조치·저장 버튼 없음)."""
         results = results if results is not None else self.s["results"]
         page = self.clear(("이전 결과 › " if readonly else "점검 및 조치 › 3. 결과 ") + header, escape=back or self.show_home)
@@ -518,7 +523,7 @@ class App:
         ttk.Checkbutton(top, text="문제 항목만 보기 (취약·수동점검·오류)", variable=only, command=draw).pack(side="left")
         draw()
         if readonly:
-            self.footer(page, left=[("← 목록으로 (뒤로)", back or self.show_home)])
+            self.footer(page, left=[("← 목록으로 (뒤로)", back or self.show_home)], right=list(extra_right))
             return
         vulns = self.engine.fixable_vulns(results)
         guides = [r for r in results if r["state"] == "VULN" and not r.get("fixable")]
@@ -637,6 +642,14 @@ class App:
             merged = [amap.get(r["id"], r) for r in results]
             self.engine.save_last(merged)
             self.s.update(results=merged, kind="fix", sid=sid, rechecks=rows, after=after)
+            run = self.s.pop("ac_run", None)
+            if run:                                      # 자동 점검 결과에서 조치했으면 조치 후 상태를 다음 비교 기준으로 남긴다
+                ok = [r["id"] for r in after if r.get("fix_state") == "FIXED"]
+                bad = [r["id"] for r in after if r.get("fix_state") in ("FAILED", "BLOCKED")]
+                try:
+                    autocheck.record_fix(self.engine, run, after, ok, bad, datetime.now())
+                except OSError:
+                    pass
             self.show_fix_result()
 
         def fail(e):
@@ -772,6 +785,133 @@ class App:
             self.show_results(readonly=True, results=rows, back=self.show_history, header=desc)
         tv.bind("<Double-1>", open_sel)
         self.footer(page, left=[("← 처음으로 (취소)", self.show_home)], right=[("열기 →", open_sel, "primary")])
+
+    # ---------------------------------------------------------------- 8b. 주기 자동 점검
+    def _text_window(self, title, text, size="820x560"):
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.geometry(size)
+        win.configure(bg=C["bg"])
+        win.transient(self.root)
+        txt = tk.Text(win, wrap="word", font=(self.font[0], 11), padx=14, pady=10, bg=C["card"], relief="flat")
+        sb = ttk.Scrollbar(win, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.insert("1.0", text)
+        txt.configure(state="disabled")
+        bar = ttk.Frame(win)
+        bar.pack(side="bottom", fill="x", padx=12, pady=8)
+        ttk.Button(bar, text="닫기", command=win.destroy).pack(side="right")
+        sb.pack(side="right", fill="y")
+        txt.pack(fill="both", expand=True)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.focus_set()
+
+    def show_autocheck(self):
+        eng = self.engine
+        page = self.clear("주기 자동 점검", escape=self.show_home)
+        self.title(page, "주기 자동 점검", "정한 주기마다 점검만 자동으로 실행합니다. 시스템은 바꾸지 않고 결과는 isms-autocheck 폴더에 쌓입니다. 조치는 아래 결과에서 직접 고른 항목만 실행합니다.")
+        st = autocheck.status(eng.data_dir)
+        card = ttk.Frame(page, style="Card.TFrame")
+        card.pack(fill="x", pady=(0, 10))
+        head = "켜짐 · %s일마다 · 매일 %s · %s" % (st["period_days"], st["time"], st["scheduler"]) if st["enabled"] else "꺼짐"
+        ttk.Label(card, text="자동 점검: " + head, style="CardTitle.TLabel").pack(anchor="w", padx=14, pady=(10, 0))
+        ttk.Label(card, text="마지막 점검: %s    다음 점검: %s" % ((st["last_run"] or "없음").replace("T", " "), st["next"] or "-"),
+                  style="CardMuted.TLabel").pack(anchor="w", padx=14)
+        row = ttk.Frame(card, style="CardRow.TFrame")
+        row.pack(anchor="w", padx=14, pady=(8, 12))
+        ttk.Label(row, text="점검 주기", style="CardTitle.TLabel").pack(side="left", padx=(0, 10))
+        var = tk.IntVar(value=st["period_days"] or 30)
+        for d in autocheck.PERIODS:
+            ttk.Radiobutton(row, text=f"{d}일", value=d, variable=var, style="Card.TRadiobutton").pack(side="left", padx=(0, 8))
+
+        ttk.Label(row, text="   시작 시각", style="CardTitle.TLabel").pack(side="left", padx=(16, 8))
+        tvar = tk.StringVar(value="" if st["time"] == autocheck.DEFAULT_TIME else st["time"])
+        ttk.Entry(row, textvariable=tvar, width=8).pack(side="left")
+        ttk.Label(row, text=f"HH:MM  (비우면 야간 {autocheck.DEFAULT_TIME})", style="CardMuted.TLabel").pack(side="left", padx=(8, 0))
+
+        def enable():
+            try:
+                conf = autocheck.enable(eng.data_dir, var.get(), autocheck.exec_argv(eng.data_dir, "/var/lib/isms-tool",
+                                                                                     Path(__file__).resolve().parents[1] / "main.py"),
+                                        time=tvar.get())
+            except (autocheck.AutocheckError, OSError) as e:
+                self.error_box("자동 점검을 켜지 못했습니다", str(e))
+                return
+            self.info_box("자동 점검", f"{var.get()}일 주기, 매일 {conf['time']} 에 켰습니다. 점검만 하며 시스템은 바꾸지 않습니다.")
+            self.show_autocheck()
+
+        def disable():
+            if self.ask("자동 점검 끄기", "자동 점검을 끌까요? 지금까지의 결과는 그대로 남습니다."):
+                try:
+                    autocheck.disable(eng.data_dir)
+                except OSError as e:
+                    self.error_box("끌 수 없습니다", str(e))
+                    return
+                self.show_autocheck()
+
+        def now():
+            page2 = self.clear("주기 자동 점검 › 점검 중")
+            self.title(page2, "자동 점검을 한 번 실행합니다", "점검만 하며 시스템은 바꾸지 않습니다. 결과는 isms-autocheck 폴더에 저장됩니다.")
+            bar = ttk.Progressbar(page2, maximum=len(eng.order), mode="determinate")
+            bar.pack(fill="x", pady=(8, 6))
+            lbl = ttk.Label(page2, text="시작하는 중…", style="Muted.TLabel")
+            lbl.pack(anchor="w")
+            self.on_progress = lambda n, tot, iid: (bar.configure(value=n - 1), lbl.configure(text=f"{n} / {tot}   {iid}  {eng.items[iid]['title']}"))
+            self.run_bg(lambda p: autocheck.run_scheduled(eng, force=True, progress=p), lambda _r: self.show_autocheck(),
+                        lambda e: (self.error_box("자동 점검 실패", str(e)) if e else None, self.show_autocheck()))
+
+        def hist():
+            text = next((x for x in (autocheck.read_history(b) for b in autocheck.autocheck_bases()) if x), "")
+            self._text_window("자동 점검 이력 (history.txt)", text or "자동 점검 기록이 없습니다.")
+        btns = ttk.Frame(page, style="Body.TFrame")
+        btns.pack(fill="x", pady=(0, 8))
+        for text, fn, style in (("켜기 / 주기 바꾸기", enable, "Primary.TButton"), ("끄기", disable, "TButton"),
+                                ("지금 점검", now, "TButton"), ("이력 보기", hist, "TButton")):
+            ttk.Button(btns, text=text, command=fn, style=style).pack(side="left", padx=(0, 8))
+        ttk.Label(page, text="저장된 자동 점검 결과 (두 번 누르면 열립니다)", style="Muted.TLabel").pack(anchor="w", pady=(6, 2))
+        runs = autocheck.list_runs()
+        cols = (("name", "점검 시각", 200), ("req", "취약(필수)", 100), ("opt", "취약(선택)", 100), ("man", "수동점검", 90),
+                ("good", "양호", 80), ("chg", "변경", 80))
+        tv = ttk.Treeview(page, columns=[c[0] for c in cols], show="headings", height=10, selectmode="browse")
+        for c, h, w in cols:
+            tv.heading(c, text=h)
+            tv.column(c, width=w, anchor="w")
+        for n, r in enumerate(runs):
+            c = r["counts"]
+            tv.insert("", "end", iid=str(n), values=(r["name"], c.get("REQ", 0), c.get("OPT", 0), c.get("MAN", 0), c.get("GOOD", 0), f"{r['changes']}건"))
+        tv.pack(fill="both", expand=True)
+        if not runs:
+            ttk.Label(page, text="저장된 자동 점검 결과가 없습니다. ‘지금 점검’ 으로 먼저 한 번 실행해 보세요.", style="Muted.TLabel").pack(anchor="w", pady=8)
+
+        def open_sel(_e=None):
+            sel = tv.selection()
+            if not sel:
+                self.info_box("선택 없음", "열 결과를 먼저 고르세요.")
+                return
+            try:
+                self.show_autocheck_run(autocheck.load_run(runs[int(sel[0])]["dir"]))
+            except autocheck.AutocheckError as e:
+                self.error_box("열 수 없음", str(e))
+        tv.bind("<Double-1>", open_sel)
+        self.footer(page, left=[("← 처음으로", self.show_home)], right=[("결과 열기 →", open_sel, "primary")])
+
+    def show_autocheck_run(self, run):
+        """자동 점검 결과 한 건: 결과 표 + 변경 보고서 + (원하면) 항목을 골라 조치."""
+        rows = run["results"]
+
+        def report():
+            p = Path(run["dir"]) / "report.txt"
+            ok = p.is_file() and not p.is_symlink()
+            self._text_window(f"변경 보고서 {run['name']}", p.read_text(encoding="utf-8") if ok else "보고서 파일이 없습니다.")
+
+        def fix():
+            if not self.engine.fixable_vulns(rows):
+                self.info_box("조치할 항목 없음", t("no_vuln"))
+                return
+            self.s.update(results=rows, before=rows, kind="scan", ac_run=run)
+            self.show_fix_select()
+        self.show_results(readonly=True, results=rows, back=self.show_autocheck, header=f"자동 점검 {run['name']}",
+                          extra_right=[("변경 보고서 보기", report), ("조치할 항목 고르기 →", fix, "danger")])
 
     # ---------------------------------------------------------------- 9. 스냅샷 복구
     def show_restore_list(self):

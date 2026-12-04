@@ -52,6 +52,28 @@ vm  vuln: U-02, U-18          # 취약 항목이 없으면  vm  vuln: X
 - 항목 스크립트(`code/scripts`)를 고쳤다면 `python3 tools/gen_lite_check.py` 로 다시 생성하세요. 파일을 직접 고치지 마세요.
 - 조치, 스냅샷 복구, 가이드 생성은 1, 2번 프로그램에만 있습니다.
 
+## 4. 주기 자동 점검
+
+정한 주기마다 **점검만** 자동으로 실행합니다. 시스템은 바꾸지 않습니다. 스케줄은 systemd timer로 등록하고, systemd가 없으면 cron을 씁니다. 타이머는 매일 정한 시각에 깨어나며, 마지막 점검 후 설정한 주기가 지났을 때만 점검합니다.
+
+```bash
+sudo ../isms_run --autocheck-enable 30 --autocheck-time 03:30   # 주기(7/15/30/90일)와 매일 시작 시각
+sudo ../isms_run --autocheck-enable 30                          # 터미널에서는 시각을 묻고, 엔터만 치면 02:00
+sudo ../isms_run --autocheck-run --force                        # 주기와 상관없이 지금 1회 점검
+sudo ../isms_run --autocheck-status                             # 설정, 마지막·다음 점검
+sudo ../isms_run --autocheck-history                            # history.txt 출력
+sudo ../isms_run --autocheck-list                               # 저장된 결과 목록
+sudo ../isms_run --autocheck-show [이름]                        # 결과 보기(기본: 가장 최근, --show-all 은 양호 포함)
+sudo ../isms_run --autocheck-fix --fix-scope required --yes     # 가장 최근 결과에서 조치(--ids U-16,U-18 로 항목 지정)
+sudo ../isms_run --autocheck-disable                            # 끄기
+```
+
+- 터미널 화면은 4번 메뉴, GUI는 처음 화면의 **4. 주기 자동 점검** 에서 주기·시각 설정, 지금 점검, 이력 보기, 결과 열기, 항목 골라 조치를 할 수 있습니다.
+- 전체 파일 검색 항목(U-15, 23, 25, 26)도 항상 점검하므로 시간이 걸립니다. 서버가 한가한 시각으로 시작 시각을 정하세요.
+- 조치는 자동으로 하지 않습니다. 결과에서 고른 항목만 기존과 같은 흐름(스냅샷 → 조치 → 재점검)으로 실행하며, 로그인 영향 항목은 `--allow-risky` 가 있어야 합니다.
+- 변경 보고(`report.txt`)는 항목별 상세 없이 **악화 · 개선 · 변동** 만 적습니다. 비교 기준은 가장 최근의 자동 점검, 또는 그 결과에서 실행한 조치 후 상태 중 나중 것입니다.
+- 스케줄이 부르는 명령은 `--autocheck-run` 입니다. `isms_run`, `isms_run_gui` 어느 쪽이든 이 옵션을 받습니다.
+
 ## 결과물 위치
 
 빌드한 실행 파일(`isms_run`, `isms_run_gui`)과 같은 폴더에 생성됩니다.
@@ -60,6 +82,8 @@ vm  vuln: U-02, U-18          # 취약 항목이 없으면  vm  vuln: X
 |---|---|
 | `isms-report/yy-mm-dd_hh-mm/` | 점검·조치 결과 (JSON 원본, TXT · CSV · Excel 변환) |
 | `isms-guid/yy-mm-dd_hh-mm/` | 미해결 항목별 가이드 `U-XX_(제목)_guid.txt` |
+| `isms-autocheck/history.txt` | 주기 자동 점검 이력(점검마다 두 줄 요약, 최신이 아래) |
+| `isms-autocheck/yy-mm-dd_hh-mm/` | 자동 점검 1회분: `report.txt`(직전 상태와 달라진 항목), `results.json`, `guide/` |
 
 ## 지원 OS
 

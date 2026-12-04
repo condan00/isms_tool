@@ -1,5 +1,6 @@
 """체크박스형 TUI (questionary + rich). 엔진 기능을 호출만 하고 화면만 담당한다."""
 import os
+from pathlib import Path
 import questionary
 from rich.console import Console
 from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn
@@ -9,7 +10,7 @@ from . import guide as guidemod
 from .engine import EngineBusy
 from .items import filter_items
 from .messages import t, state_text
-from . import guidefiles, history
+from . import autocheck, guidefiles, history
 from .report import REPORTERS, build_report, save_run
 from .util import run_stamp, restart_notices
 
@@ -277,12 +278,113 @@ def history_flow(engine, info):
             show_table(rep["results"])
 
 
+AC_STYLE = {"REQ": "bold red", "OPT": "dark_orange", "MAN": "yellow", "GOOD": "green", "NA": "dim"}
+
+
+def _ac_head(engine):
+    s = autocheck.status(engine.data_dir)
+    if not s["enabled"]:
+        return "자동 점검: 꺼짐"
+    return (f"자동 점검: 켜짐 · {s['period_days']}일 주기 · 매일 {s['time']} · {s['scheduler']} · 마지막 {s['last_run'] or '없음'}"
+            f" · 다음 {s['next'] or '-'}")
+
+
+def _ac_show_run(engine, run):
+    """자동 점검 결과 한 건: 요약, 변경 비교(report.txt), 문제 항목 표."""
+    c = run["counts"]
+    console.print(f"[bold]{run['name']}[/bold]  " + " · ".join(f"{autocheck.CAT_LABEL[k]} {c.get(k, 0)}" for k in ("REQ", "OPT", "MAN", "GOOD")))
+    rp = Path(run["dir"]) / "report.txt"
+    if rp.is_file() and not rp.is_symlink():
+        console.print(rp.read_text(encoding="utf-8"))
+    tb = Table(show_lines=False)
+    for col in ("중요도", "코드", "항목", "분류", "근거"):
+        tb.add_column(col, overflow="fold")
+    for r in run["results"]:
+        if r["cat"] in ("GOOD", "NA"):
+            continue
+        tb.add_row(r["severity"], r["id"], r["title"], f"[{AC_STYLE[r['cat']]}]{autocheck.CAT_LABEL[r['cat']]}[/]", (r.get("evidence") or "")[:60])
+    console.print(tb)
+    console.print(f"가이드: {run['dir']}/guide/")
+
+
+def autocheck_flow(engine, info):
+    """주기 설정 → 점검만 자동 실행. 결과는 여기서 보고, 원하는 항목만 골라 조치한다(조치는 사람이 선택할 때만)."""
+    from pathlib import Path as _P
+    while True:
+        console.print(f"\n[bold]{_ac_head(engine)}[/bold]")
+        s = autocheck.status(engine.data_dir)
+        act = questionary.select("무엇을 할까요?", choices=[
+            _choice("주기를 정하고 자동 점검 켜기 / 바꾸기", "enable"),
+            *([_choice("자동 점검 끄기", "disable")] if s["enabled"] else []),
+            _choice("지금 한 번 점검하기", "now"), _choice("점검 결과 보기 · 조치", "view"),
+            _choice("이력 보기 (history.txt)", "hist"), _back("← 처음으로")]).ask()
+        if act in (None, BACK):
+            return
+        try:
+            if act == "enable":
+                p = questionary.select("점검 주기를 고르세요", choices=[_choice(f"{d}일마다", d) for d in autocheck.PERIODS] + [_back()]).ask()
+                if p in (None, BACK):
+                    continue
+                when = questionary.text(f"점검을 시작할 시각 (HH:MM, 비우면 야간 {autocheck.DEFAULT_TIME})", default="").ask()
+                if when is None:
+                    continue
+                main_file = _P(__file__).resolve().parents[1] / "main.py"
+                conf = autocheck.enable(engine.data_dir, p, autocheck.exec_argv(engine.data_dir, "/var/lib/isms-tool", main_file), time=when)
+                console.print(f"{p}일 주기, 매일 {conf['time']} 에 켰습니다. 점검만 하며 시스템은 바꾸지 않습니다. 결과: {autocheck.autocheck_bases()[0]}")
+            elif act == "disable":
+                autocheck.disable(engine.data_dir)
+                console.print("자동 점검을 껐습니다. 기존 결과는 남겨 둡니다.")
+            elif act == "now":
+                with Progress(TextColumn("{task.description}"), BarColumn(), TextColumn("{task.completed}/{task.total}"),
+                              TimeElapsedColumn(), console=console) as prog:
+                    task = prog.add_task("점검 중", total=len(engine.order))
+                    res = autocheck.run_scheduled(engine, force=True, progress=lambda n, tot, iid: prog.update(task, completed=n - 1, description=f"점검 중 {iid}"))
+                c = res["counts"]
+                console.print("완료: " + " · ".join(f"{autocheck.CAT_LABEL[k]} {c[k]}" for k in ("REQ", "OPT", "MAN", "GOOD"))
+                              + ("  (첫 점검)" if res["first"] else f"  변경 {len(res['changes'])}건"))
+                console.print(f"저장: {res['dir']}")
+            elif act == "hist":
+                text = next((x for x in (autocheck.read_history(b) for b in autocheck.autocheck_bases()) if x), "")
+                console.print(text or "자동 점검 기록이 없습니다.")
+            elif act == "view":
+                _ac_view(engine)
+        except (autocheck.AutocheckError, EngineBusy, OSError) as e:
+            console.print(f"[red]{e}[/red]")
+
+
+def _ac_view(engine):
+    from datetime import datetime
+    while True:
+        runs = autocheck.list_runs()
+        if not runs:
+            console.print("저장된 자동 점검 결과가 없습니다.")
+            return
+        pick = questionary.select("볼 결과를 선택하세요", choices=[
+            _choice(f"{r['name']}  취약(필수) {r['counts'].get('REQ', 0)} · 취약(선택) {r['counts'].get('OPT', 0)} · 수동 {r['counts'].get('MAN', 0)} · 양호 {r['counts'].get('GOOD', 0)}  변경 {r['changes']}건", r["dir"])
+            for r in runs] + [_back()]).ask()
+        if pick in (None, BACK):
+            return
+        run = autocheck.load_run(pick)
+        _ac_show_run(engine, run)
+        if not engine.fixable_vulns(run["results"]):
+            continue
+        if not questionary.confirm("이 결과에서 항목을 골라 조치할까요? (조치 전 스냅샷을 만들고 끝나면 재점검합니다)", default=False).ask():
+            continue
+        after, sid = fix_flow(engine, run["results"])
+        if after:
+            ok = [r["id"] for r in after if r.get("fix_state") == "FIXED"]
+            bad = [r["id"] for r in after if r.get("fix_state") in ("FAILED", "BLOCKED")]
+            autocheck.record_fix(engine, run, after, ok, bad, datetime.now())
+            console.print("조치 후 상태를 다음 자동 점검의 비교 기준으로 저장했습니다.")
+
+
 def main_loop(engine, info):
     show_env(info)
     while True:
         act = questionary.select(t("menu_main"), choices=[
             _choice(t("menu_scan_fix"), "fix"), _choice(t("menu_last"), "last"),
-            _choice(t("menu_restore"), "restore"), _choice(t("menu_quit"), "quit")]).ask()
+            _choice(t("menu_restore"), "restore"), _choice(t("menu_autocheck"), "autocheck"),
+            _choice(t("menu_quit"), "quit")]).ask()
         if act in (None, "quit"):
             return 0
         if act == "fix":
@@ -305,3 +407,5 @@ def main_loop(engine, info):
             history_flow(engine, info)
         elif act == "restore":
             restore_flow(engine)
+        elif act == "autocheck":
+            autocheck_flow(engine, info)

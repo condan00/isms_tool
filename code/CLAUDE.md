@@ -18,12 +18,14 @@ isms/snapshot.py         날짜별 스냅샷 생성·복구 (해시 검증)
 isms/guide.py            조치 권고 가이드 생성
 isms/report.py           JSON 원본 → HTML/TXT/CSV/XLSX 변환, isms-report/<yy-mm-dd_hh-mm>/ 저장(save_run)
 isms/guidefiles.py       스크립트로 처리 안 된 항목의 가이드 → isms-guid/<yy-mm-dd_hh-mm>/U-XX_(제목)_guid.txt
+isms/autocheck.py        주기(7/15/30/90일) 자동 점검: 점검만 한다. isms-autocheck/history.txt + <시각>/{results.json,report.txt,guide/}. 비교 기준(baseline)=가장 최근 자동 점검 또는 그 결과에서 실행한 조치 후 상태
 isms/tui.py              questionary + rich 체크박스 UI (엔진을 호출만 한다)
 isms/messages.py         화면 문구는 전부 여기 (코드에 한글 문구를 직접 쓰지 않는다)
 isms/util.py             경로 신뢰 검사, 0600 쓰기, 마스킹, 감사 로그, sudo 사용자 처리
 tests/test_engine.py     pytest
 ```
 엔진은 화면을 모르고, TUI/CLI는 엔진을 호출만 한다. 이 경계를 유지한다.
+자동 점검은 무인 실행이므로 **점검만** 한다(스케줄이 부르는 `--autocheck-run` 은 조치·복구를 하지 않는다). 조치는 사람이 결과에서 골라 실행할 때만(`--autocheck-fix`, TUI/GUI) 하고 기존 스냅샷·재점검 흐름을 그대로 쓴다.
 
 ## 명령
 ```

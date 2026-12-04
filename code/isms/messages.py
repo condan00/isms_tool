@@ -14,6 +14,7 @@ MESSAGES = {
         "menu_scan_fix": "1. 점검 및 조치",
         "menu_last": "2. 이전 점검 결과 보기",
         "menu_restore": "3. 스냅샷으로 복구",
+        "menu_autocheck": "4. 주기 자동 점검 (설정 · 결과 · 조치)",
         "menu_quit": "종료",
         "pick_items": "점검할 항목을 선택하세요 (스페이스: 선택, a: 전체, 엔터: 확인)",
         "pick_preset": "점검 범위를 선택하세요",

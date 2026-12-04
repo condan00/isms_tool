@@ -5,6 +5,9 @@
 자동화:   sudo ./isms_tool --scan-only --severity 상 --format html,json --scope vuln
           sudo ./isms_tool --fix --ids U-16,U-18 --yes
 복구:     sudo ./isms_tool --list-snapshots / --restore 20261113-101500 --yes
+자동 점검: sudo ./isms_tool --autocheck-enable 30      # 7/15/30/90일 주기로 점검만 자동 실행(조치는 하지 않음)
+          sudo ./isms_tool --autocheck-status / --autocheck-history / --autocheck-show / --autocheck-run --force
+          sudo ./isms_tool --autocheck-fix --fix-scope required --yes   # 가장 최근 자동 점검 결과에서 조치
 """
 import argparse
 import os
@@ -19,6 +22,7 @@ from isms import guidefiles
 from isms.report import REPORTERS, build_report, save_run, SCOPES
 from isms.runner import script_path
 from isms.util import default_report_dir
+from isms import autocheck
 
 RISKY = {"U-01", "U-02", "U-03", "U-06", "U-08"}
 DEFAULT_DATA = "/var/lib/isms-tool"
@@ -43,6 +47,20 @@ def parse_args(argv):
     p.add_argument("--fix-groups", default="", help="분류(file,config,service). --fix-scope groups 와 함께 사용")
     p.add_argument("--with-optional", action="store_true", help="--fix-scope groups 에서 ? 항목도 조치")
     p.add_argument("--out", help="리포트 저장 기본 폴더(기본: isms 폴더 옆 isms-report). 안에 yy-mm-dd_hh-mm 폴더가 생깁니다")
+    g = p.add_argument_group("주기 자동 점검(점검만 수행)")
+    g.add_argument("--autocheck-enable", type=int, metavar="DAYS", choices=autocheck.PERIODS,
+                   help="주기를 정하고 스케줄 등록: " + "/".join(map(str, autocheck.PERIODS)) + "일")
+    g.add_argument("--autocheck-time", metavar="HH:MM", help="--autocheck-enable 과 함께: 매일 점검을 시작할 시각(비우면 02:00). 터미널에서 시각 없이 켜면 물어봅니다")
+    g.add_argument("--autocheck-disable", action="store_true", help="자동 점검 스케줄 해제")
+    g.add_argument("--autocheck-status", action="store_true", help="설정과 마지막 실행 확인")
+    g.add_argument("--autocheck-run", action="store_true", help="스케줄이 부르는 실행(주기가 지났을 때만 점검). --force 면 지금 바로")
+    g.add_argument("--force", action="store_true", help="--autocheck-run 을 주기와 상관없이 지금 실행")
+    g.add_argument("--autocheck-history", action="store_true", help="isms-autocheck/history.txt 출력")
+    g.add_argument("--autocheck-list", action="store_true", help="저장된 자동 점검 결과 목록")
+    g.add_argument("--autocheck-show", nargs="?", const="latest", metavar="NAME", help="자동 점검 결과 보기(기본: 가장 최근)")
+    g.add_argument("--show-all", action="store_true", help="--autocheck-show 에서 양호 항목까지 모두 표시")
+    g.add_argument("--autocheck-fix", nargs="?", const="latest", metavar="NAME",
+                   help="자동 점검 결과에서 조치(기본: 가장 최근). --ids 또는 --fix-scope 와 --yes 필요")
     p.add_argument("--list-snapshots", action="store_true")
     p.add_argument("--restore", metavar="SNAPSHOT_ID")
     p.add_argument("--data-dir", default=DEFAULT_DATA)
@@ -141,6 +159,89 @@ def noninteractive(args, info, engine):
     return 1 if bad else 0
 
 
+def autocheck_cmd(args, info, engine):
+    """주기 자동 점검 관련 명령. 처리했으면 종료 코드를, 해당 없으면 None 을 돌려준다."""
+    ac = autocheck
+    if args.autocheck_enable:
+        argv = ac.exec_argv(args.data_dir, DEFAULT_DATA, __file__)
+        when = args.autocheck_time
+        if when is None and sys.stdin.isatty():
+            when = input(f"점검을 시작할 시각을 HH:MM 으로 입력하세요 (그냥 엔터 = 야간 {ac.DEFAULT_TIME}): ")
+        conf = ac.enable(args.data_dir, args.autocheck_enable, argv, time=when)
+        print(f"자동 점검을 켰습니다: {conf['period_days']}일마다 {conf['time']} ({conf['scheduler']}). 점검만 하며 시스템은 바꾸지 않습니다.")
+        print(f"결과 위치: {Path(autocheck.autocheck_bases()[0])}  (history.txt, 날짜별 폴더)")
+        print("지금 한 번 확인하려면: --autocheck-run --force")
+        return 0
+    if args.autocheck_disable:
+        ac.disable(args.data_dir)
+        print("자동 점검을 껐습니다. 기존 결과는 그대로 남겨 둡니다.")
+        return 0
+    if args.autocheck_status:
+        s = ac.status(args.data_dir)
+        print(f"자동 점검: {'켜짐' if s['enabled'] else '꺼짐'}" + (f" · {s['period_days']}일 주기 · 매일 {s['time']} · {s['scheduler']}" if s["enabled"] else ""))
+        print(f"마지막 점검: {s['last_run'] or '없음'}" + (f" ({s['last_name']})" if s["last_name"] else ""))
+        s["next"] and print(f"다음 점검: {s['next']}")
+        return 0
+    if args.autocheck_run:
+        res = ac.run_scheduled(engine, force=args.force)
+        if res["status"] == "disabled":
+            print("자동 점검이 꺼져 있습니다. (--autocheck-enable 로 켜거나 --force 로 지금 실행)")
+        elif res["status"] == "not_due":
+            print(f"아직 주기가 지나지 않았습니다. 다음 점검: {res['next']}")
+        else:
+            c = res["counts"]
+            print(f"자동 점검 완료: 취약(필수) {c['REQ']} · 취약(선택) {c['OPT']} · 수동점검 {c['MAN']} · 양호 {c['GOOD']}")
+            print("비교: " + ("첫 점검(비교 기준 없음)" if res["first"] else f"변경 {len(res['changes'])}건" + (
+                f" (악화 {sum(1 for x in res['changes'] if x['dir'] == '악화')})" if res["changes"] else "")))
+            res["note"] and print(f"[안내] {res['note']}", file=sys.stderr)
+            print(f"저장: {res['dir']}  ·  이력: {res['history']}")
+        return 0
+    if args.autocheck_history:
+        for b in ac.autocheck_bases():
+            text = ac.read_history(b)
+            if text:
+                print(text, end="")
+                return 0
+        print("자동 점검 기록이 없습니다.")
+        return 0
+    if args.autocheck_list:
+        runs = ac.list_runs()
+        for r in runs:
+            c = r["counts"]
+            print(f"{r['name']}  취약(필수) {c.get('REQ', 0)} · 취약(선택) {c.get('OPT', 0)} · 수동점검 {c.get('MAN', 0)} · 양호 {c.get('GOOD', 0)}  변경 {r['changes']}건")
+        runs or print("저장된 자동 점검 결과가 없습니다.")
+        return 0
+    if args.autocheck_show:
+        run = ac.find_run(args.autocheck_show)
+        c = run["counts"]
+        print(f"{run['name']}  취약(필수) {c.get('REQ', 0)} · 취약(선택) {c.get('OPT', 0)} · 수동점검 {c.get('MAN', 0)} · 양호 {c.get('GOOD', 0)}")
+        for r in run["results"]:
+            if args.show_all or r["cat"] not in ("GOOD", "NA"):
+                print(f"{r['id']:6} {ac.CAT_LABEL[r['cat']]:10} {r['title']}")
+        print(f"보고서: {run['dir']}/report.txt   가이드: {run['dir']}/guide/")
+        return 0
+    if args.autocheck_fix:
+        if not args.yes:
+            print("--autocheck-fix 는 --yes 와 함께 써야 합니다.", file=sys.stderr)
+            return 2
+        run = ac.find_run(args.autocheck_fix)
+        ids = [i for i in (args.ids or "").split(",") if i]
+        res = ac.apply_from_run(engine, run, mode="ids" if ids else args.fix_scope, ids=ids,
+                                groups=[g for g in args.fix_groups.split(",") if g], with_optional=args.with_optional,
+                                allow_risky=args.allow_risky)
+        if res["skipped_risky"]:
+            print(f"로그인에 영향을 줄 수 있는 항목은 건너뜁니다: {','.join(res['skipped_risky'])} (--allow-risky 로 허용)", file=sys.stderr)
+        if not res["targets"]:
+            print("조치할 항목이 없습니다.")
+            return 0
+        print("조치 후 재점검 결과")
+        for x in res["rechecks"]:
+            print(f"{x['id']:6} {messages.t('st_' + x['before']):8} → {messages.t('st_' + x['after']):8} {x['title']}  [{x['evidence'][:60]}]")
+        print(f"조치 {len(res['fixed'])}건 성공 · {len(res['failed'])}건 실패 · 스냅샷: {res['sid']}")
+        return 1 if res["failed"] else 0
+    return None
+
+
 def main(argv=None):
     args = parse_args(argv or sys.argv[1:])
     messages.LANG = args.lang if args.lang in messages.MESSAGES else "ko"
@@ -164,6 +265,9 @@ def main(argv=None):
             r = engine.restore(args.restore)
             print(messages.t("restore_done", ok=len(r["ok"]), fail=len(r["fail"])))
             return 1 if r["fail"] else 0
+        rc = autocheck_cmd(args, info, engine)
+        if rc is not None:
+            return rc
         if args.scan_only or args.fix or args.ids or args.severity or args.format:
             return noninteractive(args, info, engine)
         if not sys.stdin.isatty():
@@ -172,6 +276,9 @@ def main(argv=None):
         from isms import tui
         return tui.main_loop(engine, info)
     except EngineBusy as e:
+        print(f"[오류] {e}", file=sys.stderr)
+        return 2
+    except (autocheck.AutocheckError, OSError) as e:
         print(f"[오류] {e}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

@@ -41,6 +41,10 @@ class Engine:
         finally:
             os.close(fd)
 
+    def exclusive(self):
+        """조치·복구와 겹치지 않게 하는 잠금(자동 점검이 쓴다). 이미 작업 중이면 EngineBusy."""
+        return self._lock()
+
     # ---------- 점검 (읽기 전용) ----------
     def check_one(self, iid):
         it = self.items[iid]

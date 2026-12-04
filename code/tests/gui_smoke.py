@@ -59,12 +59,16 @@ def main(outdir):
     out.mkdir(parents=True, exist_ok=True)
 
     def pump(sec=0.4, until=None, timeout=20):
+        """mainloop 를 잠시 돌린다(파이썬 3.12+ 의 tkinter 는 mainloop 밖에서 다른 스레드가 Tk 변수를 읽으면 오류를 낸다)."""
         end = time.time() + (timeout if until else sec)
-        while time.time() < end:
-            app.root.update()
-            if until and until():
-                break
-            time.sleep(0.03)
+
+        def tick():
+            if (until and until()) or time.time() >= end:
+                app.root.quit()
+            else:
+                app.root.after(30, tick)
+        app.root.after(30, tick)
+        app.root.mainloop()
         app.root.update()
 
     def asciize():
@@ -118,7 +122,7 @@ def main(outdir):
     app.show_save(); shot("07_save")
     btn = [w for w in app.body.winfo_children()[0].winfo_children()[-1].winfo_children() if w.cget("text") == "저장"][0]
     btn.invoke(); pump(until=lambda: not app.busy)
-    assert list((tmp / "isms-report").glob("*/*.json")) and list((tmp / "isms-guid").glob("*/U-*_guid.txt")), "저장 실패"
+    assert list((tmp / "isms-report").glob("*/*.json")), "저장 실패"       # 가이드 저장은 체크박스(기본 해제)라 여기서는 확인하지 않는다
     shot("07b_saved")
     app.show_history(); shot("08_history")
     app.show_restore_list(); shot("09_restore_list")
@@ -130,6 +134,21 @@ def main(outdir):
     assert oct(os.stat(target).st_mode)[-3:] == "666", oct(os.stat(target).st_mode)      # 조치 전(666)으로 복구됨
     shot("10b_restored")
     app.show_results(readonly=True, results=app.s["results"], back=app.show_history, header="smoke"); shot("11_readonly")
+    # 주기 자동 점검: 화면 → 지금 점검 → 결과 열기 → 항목 골라 조치 → 비교 기준 갱신
+    from isms import autocheck as _ac
+    _ac.app_dir = lambda: tmp
+    app.show_home(); shot("12_home_4cards")
+    app.show_autocheck(); shot("13_autocheck_empty")
+    res = _ac.run_scheduled(eng, force=True)
+    app.show_autocheck(); shot("14_autocheck_list")
+    run = _ac.load_run(res["dir"])
+    app.show_autocheck_run(run); shot("15_autocheck_run")
+    app.s.update(results=run["results"], before=run["results"], kind="scan", ac_run=run)
+    app.show_fix_select(); shot("16_autocheck_fix_select")
+    app.start_fix(["U-01"]); pump(until=lambda: not app.busy and "rechecks" in app.s)
+    assert "ac_run" not in app.s and _ac.load_baseline(eng.data_dir)["source"] == "fix"
+    assert "조치(" in (tmp / "isms-autocheck" / "history.txt").read_text(encoding="utf-8")
+    shot("17_autocheck_fixed")
     # Esc = 뒤로/취소
     app.show_fix_select(); app.root.event_generate("<Escape>"); pump(0.3)
     assert "3. 결과" in app.crumb.cget("text"), app.crumb.cget("text")

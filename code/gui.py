@@ -49,6 +49,10 @@ def popup(title, msg):
 
 
 def main(argv=None):
+    rest = argv if argv is not None else sys.argv[1:]
+    if any(a.startswith("--autocheck") for a in rest):      # 주기 자동 점검은 화면 없이 CLI 와 같은 코드로 처리(스케줄이 이 실행 파일을 부를 수 있다)
+        import main as cli
+        return cli.main(rest)
     try:
         import tkinter  # noqa: F401
     except ImportError as e:

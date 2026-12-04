@@ -9,7 +9,7 @@ import re
 
 from . import guide as guidemod
 from .messages import t, state_text
-from .util import app_dir, make_run_dir, write_files
+from .util import app_dir, as_user, ensure_private_dir, make_run_dir, sudo_user, write_files
 
 NEED_STATES = ("VULN", "MANUAL", "ERROR")
 SHOW_MAX = 100          # 가이드 파일에 적는 목록 최대 줄 수(넘으면 건수만 표시)
@@ -70,3 +70,15 @@ def write_guides(results, items, base=None, stamp=None):
     d, note = make_run_dir(base or app_dir() / "isms-guid", "isms-guid", stamp)
     files = {f"{r['id']}_{safe_name(r['title'])}_guid.txt": render(r, items) for r in targets}
     return d, write_files(d, files), note
+
+
+def write_guides_into(results, items, directory):
+    """정해진 폴더(예: isms-autocheck/<시각>/guide) 안에 가이드 파일을 만든다. 만들 항목이 없으면 폴더도 만들지 않는다.
+    (폴더, 만든 파일 목록) 을 돌려준다."""
+    targets = [r for r in results if needs_guide(r)]
+    if not targets:
+        return None, []
+    with as_user(sudo_user()):
+        ensure_private_dir(directory)
+    files = {f"{r['id']}_{safe_name(r['title'])}_guid.txt": render(r, items) for r in targets}
+    return directory, write_files(directory, files)

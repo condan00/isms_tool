@@ -7,6 +7,7 @@ main.py ─ isms/engine.py ─ runner.py ─ scripts/items/U-xx.sh   (점검·�
    │          ├ snapshot.py   조치 전 날짜별 스냅샷 / 복구
    │          ├ guide.py      조치 권고 가이드 생성
    │          └ report.py     JSON·HTML·TXT·CSV·XLSX 출력
+   ├ autocheck.py  주기 자동 점검(스케줄 등록, isms-autocheck 저장, history.txt, 이전 상태와 비교, 결과에서 조치)
    └ tui.py (questionary + rich)
 os_info.py + scripts/detect_os.sh   실행 시작 시 OS 판별 → 지원 수준·조치 허용 여부 결정
 ```
@@ -18,6 +19,9 @@ sudo python3 main.py --scan-only --severity 상 --format html,json --scope vuln
 sudo python3 main.py --fix --ids U-16,U-18 --yes       # 비대화형 조치(U-01,02,03,06은 --allow-risky 필요)
 sudo python3 main.py --list-snapshots
 sudo python3 main.py --restore 20261113-101500 --yes
+sudo python3 main.py --autocheck-enable 30 --autocheck-time 02:00   # 7/15/30/90일 주기, 매일 시작 시각(비우면 02:00). 점검만(systemd timer 또는 cron)
+sudo python3 main.py --autocheck-run --force           # 지금 바로 1회 (스케줄이 부르는 명령은 --autocheck-run)
+sudo python3 main.py --autocheck-show / --autocheck-history / --autocheck-fix --fix-scope required --yes
 ```
 데이터(스냅샷, 감사 로그, 리포트)는 `/var/lib/isms-tool`(0700)에 저장된다. `--data-dir` 로 변경.
 
