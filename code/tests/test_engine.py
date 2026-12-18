@@ -179,6 +179,20 @@ def test_failed_apply_auto_rolls_back(env):
     assert target.read_text() == "original\n" and stat.S_IMODE(target.stat().st_mode) == 0o666
 
 
+def test_failed_item_rollback_keeps_earlier_item_fix_on_shared_file(env):
+    """같은 파일을 쓰는 항목 둘 중 뒤 항목이 실패해도, 앞 항목이 이미 성공시킨 수정은 남아야 한다.
+    (V26 까지는 실패 항목의 롤백이 '조치 전 전체 스냅샷'으로 덮어써서 앞 항목의 수정이 사라졌다)"""
+    eng, items, scripts, target, tmp = env
+    after, sid = eng.apply(["F-01", "F-02"])
+    by = {r["id"]: r for r in after}
+    assert by["F-01"]["fix_state"] == "FIXED"
+    assert by["F-02"]["fix_state"] == "FAILED" and "자동 원복" in by["F-02"]["fix_note"]
+    assert target.read_text() == "original\n"                       # F-02 가 망가뜨린 내용은 되돌아감
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644              # F-01 의 수정(644)은 유지됨
+    rows = eng.recheck(after)
+    assert {r["id"]: r["ok"] for r in rows}["F-01"] is True          # 재점검에서도 F-01 은 양호
+
+
 def test_guide_blocked_and_already_good_skipped(env):
     eng, *_ = env
     after, sid = eng.apply(["G-01", "F-03"])
@@ -465,6 +479,133 @@ def test_service_state_restored(tmp_path):
     assert listed_services(["@service\tfoo.service\tenabled=enabled\tactive=active",
                             "@service\t../x\tenabled=a\tactive=b", "@service\tbad unit.service\tenabled=a\tactive=b"]) \
         == [("foo.service", "enabled", "active")]
+
+
+def _fake_systemctl(tmp_path, state):
+    fake = tmp_path / "systemctl"
+    fake.write_text(textwrap.dedent(f"""\
+        #!/bin/bash
+        read en ac < {state}
+        case "$1" in
+          is-enabled) echo $en;;
+          is-active) echo $ac;;
+          enable) echo "enabled $ac" > {state};;
+          disable) echo "disabled $ac" > {state};;
+          start) echo "$en active" > {state};;
+          stop) echo "$en inactive" > {state};;
+        esac"""))
+    fake.chmod(0o755)
+    return fake
+
+
+def test_checkpoint_rollback_restores_file_and_service_to_just_before_item(tmp_path):
+    """체크포인트는 '항목 직전'의 현재 상태를 저장한다. 앞 항목이 바꾼 서비스 상태로 되돌아가야 한다."""
+    state = tmp_path / "state"
+    state.write_text("enabled active")
+    target = tmp_path / "t.conf"
+    target.write_text("before-batch\n")
+    store = SnapshotStore(tmp_path / "data")
+    store.systemctl = [str(_fake_systemctl(tmp_path, state))]
+    sid = store.create(["A", "B"], {"A": [str(target)], "B": [str(target)]},
+                       services_by_item={"B": [("foo.service", "enabled", "active")]})
+    # A 가 먼저 성공: 파일을 고치고 서비스를 끔
+    target.write_text("fixed-by-A\n")
+    state.write_text("disabled inactive")
+    cp = store.checkpoint("B", [str(target)], [("foo.service", "enabled", "active")])
+    target.write_text("broken-by-B\n")
+    state.write_text("enabled active")
+    r = store.rollback(cp)
+    assert not r["fail"] and "service:foo.service" in r["ok"]
+    assert target.read_text() == "fixed-by-A\n"                       # 조치 전 전체 상태가 아니라 B 직전 상태
+    assert state.read_text().split() == ["disabled", "inactive"]       # 서비스도 A 가 바꾼 상태로
+    store.discard(cp)
+    assert not cp["dir"].exists()
+    assert [s["id"] for s in store.list()] == [sid]                    # 체크포인트는 스냅샷 목록에 나타나지 않는다
+
+
+def test_checkpoint_removes_file_created_by_failed_item(tmp_path):
+    store = SnapshotStore(tmp_path / "data")
+    newf = tmp_path / "new.conf"
+    cp = store.checkpoint("B", [str(newf)])
+    newf.write_text("created by failing item")
+    assert not store.rollback(cp)["fail"] and not newf.exists()
+    store.discard(cp)
+
+
+def test_checkpoint_detects_corrupted_backup(tmp_path):
+    store = SnapshotStore(tmp_path / "data")
+    f = tmp_path / "f.conf"
+    f.write_text("orig")
+    cp = store.checkpoint("B", [str(f)])
+    f.write_text("changed")
+    (cp["files_dir"] / cp["entries"][0]["backup"]).write_text("tampered")
+    r = store.rollback(cp)
+    assert r["fail"] and f.read_text() == "changed"              # 손상된 백업으로 덮어쓰지 않는다
+    store.discard(cp)
+
+
+def test_apply_leaves_no_checkpoint_dirs_and_cleans_stale(env):
+    eng, items, scripts, target, tmp = env
+    stale = eng.data_dir / "checkpoints" / "OLD-1-x"
+    (stale / "files").mkdir(parents=True)
+    (stale / "files" / "0000.bak").write_text("leftover")
+    eng.apply(["F-01", "F-02"])                                   # 성공 1건 + 실패 1건
+    left = list((eng.data_dir / "checkpoints").iterdir())
+    assert left == []                                             # 성공/실패 모두 지우고, 남은 임시 폴더도 정리
+    assert len(eng.snaps.list()) == 1                             # 사용자 스냅샷은 그대로 1개
+
+
+def test_apply_skips_item_when_checkpoint_cannot_be_made(env, monkeypatch):
+    """되돌릴 방법(체크포인트)을 못 만들면 시스템을 바꾸지 않는다."""
+    eng, items, scripts, target, tmp = env
+    def boom(*a, **k):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(eng.snaps, "checkpoint", boom)
+    after, sid = eng.apply(["F-01"])
+    assert after[0]["fix_state"] == "FAILED" and "조치하지 않음" in after[0]["fix_note"]
+    assert stat.S_IMODE(target.stat().st_mode) == 0o666           # 실제로 건드리지 않았다
+
+
+def test_user_restore_still_uses_pre_batch_snapshot(env):
+    """사용자가 직접 하는 '복구'는 그대로 조치 전 전체 스냅샷 기준이다."""
+    eng, items, scripts, target, tmp = env
+    after, sid = eng.apply(["F-01", "F-02"])
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    eng.restore(sid)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o666
+
+
+def _run_cli_fix(eng, info, tmp, monkeypatch, *argv):
+    """main.noninteractive 를 보고서·가이드 저장은 막고 호출한다. (종료 코드, 표준오류) 를 돌려준다."""
+    import io
+    import contextlib
+    import main as cli
+    monkeypatch.setattr(cli, "save_run", lambda *a, **k: (tmp, [], ""))
+    monkeypatch.setattr(cli.guidefiles, "write_guides", lambda *a, **k: (tmp, [], ""))
+    args = cli.parse_args(["--yes", "--allow-risky", *argv])
+    err = io.StringIO()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+        rc = cli.noninteractive(args, info, eng)
+    return rc, err.getvalue()
+
+
+def test_cli_fix_ids_applies_optional_item_but_default_scope_skips_it(env, monkeypatch):
+    """--fix --ids 로 지정한 선택(?) 항목은 조치된다. --ids 가 없으면 기존처럼 필수(O) 항목만 조치한다."""
+    eng, items, scripts, target, tmp = env
+    eng.items["F-01"]["excel"] = {"shell": "?"}                    # F-01 을 선택(?) 항목으로
+    rc, err = _run_cli_fix(eng, INFO, tmp, monkeypatch, "--fix", "--ids", "F-01")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644            # 지정했으므로 조치됨
+    os.chmod(target, 0o666)
+    rc, err = _run_cli_fix(eng, INFO, tmp, monkeypatch, "--fix", "--fix-scope", "required")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o666            # ids 없이 기본 범위: 선택 항목은 건드리지 않음
+    assert "조치할 항목이 없습니다" in err                          # 조용히 넘어가지 않고 이유를 알려 줌
+
+
+def test_cli_fix_ids_reports_items_not_fixed(env, monkeypatch):
+    eng, items, scripts, target, tmp = env
+    rc, err = _run_cli_fix(eng, INFO, tmp, monkeypatch, "--fix", "--ids", "F-03,F-01")
+    assert "F-03" in err and "조치하지 않은 항목" in err           # F-03 은 이미 양호
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644            # F-01 은 조치됨
 
 
 def test_all_items_have_script_and_guide():

@@ -175,8 +175,9 @@ class Engine:
         """선택한 항목을 조치한다. (조치 후 결과 목록, 스냅샷 id) 를 돌려준다.
 
         1) 항목마다 직전에 다시 점검해 여전히 취약인 것만 대상으로 삼는다.
-        2) 대상 파일을 스냅샷으로 저장한다.
-        3) 조치 → 재점검. 조치가 실패하면 그 항목의 파일만 자동으로 되돌린다.
+        2) 대상 파일을 스냅샷으로 저장한다(나중에 사용자가 '복구'할 때 쓰는 조치 전 전체 상태).
+        3) 항목마다 조치 직전 상태를 임시로 저장(체크포인트)한 뒤 조치 → 재점검.
+           조치가 실패하면 그 체크포인트로 그 항목만 되돌린다. 같은 파일을 쓰는 앞 항목의 수정은 지우지 않는다.
         """
         with self._lock():
             targets, results = [], {}
@@ -197,8 +198,9 @@ class Engine:
                 results[iid] = cur
 
             sid = None
+            files, services = {}, {}
             if targets:
-                files, services = {}, {}
+                self.snaps.cleanup_checkpoints()      # 비정상 종료로 남은 임시 체크포인트 정리
                 for i in targets:       # 고정 목록(touches.files) + 스크립트가 알려 주는 대상(list)
                     dyn = run_item(self.items[i], "list", self.info, self.scripts_dir, self.strict)
                     extra = listed_paths(dyn["detail"]) if dyn["state"] in ("GOOD", "NA") else []
@@ -210,16 +212,31 @@ class Engine:
                 if progress:
                     progress(n, len(targets), iid)
                 it = self.items[iid]
-                run = run_item(it, "apply", self.info, self.scripts_dir, self.strict)
-                after = self.check_one(iid, use_accepted=False)
-                after["snapshot"] = sid
+                try:
+                    cp = self.snaps.checkpoint(iid, files.get(iid, []), services.get(iid, []))
+                except OSError as ex:
+                    # 되돌릴 방법을 만들지 못하면 시스템을 바꾸지 않는다
+                    after = self.check_one(iid, use_accepted=False)
+                    after.update(fix_state="FAILED", snapshot=sid,
+                                 fix_note=f"조치 직전 상태를 저장하지 못해 조치하지 않음: {ex}")
+                    audit(self.data_dir, "apply", item=iid, result="FAILED", snapshot=sid)
+                    results[iid] = after
+                    continue
+                try:
+                    run = run_item(it, "apply", self.info, self.scripts_dir, self.strict)
+                    after = self.check_one(iid, use_accepted=False)
+                    after["snapshot"] = sid
+                    done = (run["state"] in ("GOOD", "NA") and after["state"] == "GOOD") or \
+                           (run["state"] == "GOOD" and after["state"] == "MANUAL")
+                    rb = None if done else self.snaps.rollback(cp)
+                finally:
+                    self.snaps.discard(cp)
                 if run["state"] in ("GOOD", "NA") and after["state"] == "GOOD":
                     after.update(fix_state="FIXED", fix_note=run["evidence"])
                 elif run["state"] == "GOOD" and after["state"] == "MANUAL":
                     # 자동 조치 가능한 부분은 끝났고 나머지는 사람이 확인해야 하는 항목(예: U-40)
                     after.update(fix_state="FIXED", fix_note=f"{run['evidence']} (남은 부분은 수동 확인 필요)")
                 else:
-                    rb = self.snaps.restore(sid, only_items=[iid])
                     note = f"조치 실패: {run['evidence'] or after['evidence']}"
                     note += " → 자동 원복함" if not rb["fail"] else f" → 자동 원복 일부 실패({len(rb['fail'])}건)"
                     after = self.check_one(iid, use_accepted=False)

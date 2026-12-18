@@ -12,14 +12,15 @@ scripts/ubuntu/items/    우분투 전용 스크립트(U-02,03,66). OS 가 ubunt
 data/items.json          항목 정의 (tools/xlsx_to_items.py 가 엑셀에서 생성)
 data/guides.json         항목별 조치 가이드 블록 (items.json 과 같은 폴더에서 자동으로 합친다)
 ../tools/gen_perm_scripts.py 고정 파일 목록 항목(U-18,19,20,21,22,63) 스크립트 생성기
-isms/engine.py           점검 → 재점검 → 스냅샷 → 조치 → 재점검 → 자동 원복, 동시 실행 잠금
+isms/engine.py           점검 → 재점검 → 스냅샷 → (항목마다 체크포인트 → 조치 → 재점검) → 실패 항목만 자동 원복, 동시 실행 잠금
 isms/runner.py           스크립트 실행·출력 파싱 (환경 변수 최소화, 시간 제한, 경로 신뢰 검사)
-isms/snapshot.py         날짜별 스냅샷 생성·복구 (해시 검증)
+isms/snapshot.py         날짜별 스냅샷 생성·복구 (해시 검증). checkpoint/rollback/discard: 항목 조치 직전 상태의 임시 백업(data_dir/checkpoints, 스냅샷 목록과 별개). 실패한 항목은 이것으로만 되돌려서, 같은 파일을 쓰는 앞 항목의 수정을 지우지 않는다
 isms/guide.py            조치 권고 가이드 생성
 isms/report.py           JSON 원본 → HTML/TXT/CSV/XLSX 변환, isms-report/<yy-mm-dd_hh-mm>/ 저장(save_run)
 isms/guidefiles.py       스크립트로 처리 안 된 항목의 가이드 → isms-guid/<yy-mm-dd_hh-mm>/U-XX_(제목)_guid.txt
 isms/accepted.py         선택(?)·수동(X) 항목 저장(data_dir/accepted.json, 점검 결과 해시). Engine.check_one(use_accepted=True)가 저장과 같으면 state=GOOD+accepted, 다르면 accepted_changed 표시. 필수(O)는 저장 불가. apply/recheck 는 저장을 무시한다
-isms/autocheck.py        주기(7/15/30/90일) 자동 점검: 점검만 한다. isms-autocheck/history.txt + <시각>/{results.json,report.txt,guide/}. 비교 기준(baseline)=가장 최근 자동 점검 또는 그 결과에서 실행한 조치 후 상태
+isms/autocheck.py        주기(7/15/30/90일) 자동 점검(run_scheduled 는 주기 확인·점검·기록 전체를 한 잠금으로 묶고, 시계가 마지막 점검보다 과거면 바로 점검하고 기준일을 다시 잡는다): 점검만 한다. isms-autocheck/history.txt + <시각>/{results.json,report.txt,guide/}. 비교 기준(baseline)=가장 최근 자동 점검 또는 그 결과에서 실행한 조치 후 상태
+isms/execenv.py         스케줄러(systemd/cron)가 도구를 실행할 수 있는 환경 확인. SELinux 가 켜져 있으면 --autocheck-enable 때 도구 파일 라벨을 bin_t 로 바꾸고(semanage+restorecon, 안 되면 chcon) --autocheck-disable 때 되돌린다. noexec 마운트는 경고만. Ubuntu(AppArmor)는 처리 없음
 isms/tui.py              questionary + rich 체크박스 UI (엔진을 호출만 한다)
 isms/messages.py         화면 문구는 전부 여기 (코드에 한글 문구를 직접 쓰지 않는다)
 isms/util.py             경로 신뢰 검사, 0600 쓰기, 마스킹, 감사 로그, sudo 사용자 처리

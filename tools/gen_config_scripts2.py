@@ -262,10 +262,15 @@ case "${1:-}" in
     else state GOOD "${on[0]} 동작 중($(srv_note "${on[0]}"))"; fi ;;
   apply)
     [ "${#installed[@]}" -gt 0 ] || { state ERROR "NTP 서비스가 설치되어 있지 않음"; exit 1; }
-    for u in "${installed[@]}"; do systemctl enable --now "$u" >/dev/null 2>&1 && break; done
+    why=""
+    for u in "${installed[@]}"; do
+      e=$(systemctl enable --now "$u" 2>&1 >/dev/null) && { why=""; break; }
+      why="$u: $(printf '%s' "$e" | head -1 | cut -c1-80)"
+    done
     sleep 1; mapfile -t on < <(on_units)
-    if [ "${#on[@]}" -gt 0 ] && srv_ok "${on[0]}"; then state GOOD "조치 완료: ${on[0]} 활성화($(srv_note "${on[0]}"))"
-    else state ERROR "서비스를 켰으나 서버 설정이 없어 기준 미충족(수동으로 server/pool 추가 필요)"; exit 1; fi ;;
+    if [ "${#on[@]}" -eq 0 ]; then state ERROR "NTP 서비스를 시작하지 못함(${installed[*]})${why:+ - $why}"; exit 1
+    elif ! srv_ok "${on[0]}"; then state ERROR "${on[0]} 는 켰으나 동기화 서버(server/pool) 설정이 없어 기준 미충족(수동으로 server/pool 추가 필요)"; exit 1
+    else state GOOD "조치 완료: ${on[0]} 활성화($(srv_note "${on[0]}"))"; fi ;;
 ''')
 
 S["U-66"] = ("정책에 따른 시스템 로깅 설정", "rsyslog 정책: *.info→messages, authpriv→secure, mail→maillog, cron→cron, *.emerg→전체 사용자", True, r'''

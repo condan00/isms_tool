@@ -209,7 +209,7 @@ class SnapshotStore:
         if r is not None and r.returncode != 0:
             raise OSError(f"{unit}: 동작 상태 복구 실패: {r.stderr.strip()[:100]}")
 
-    def _restore_one(self, sid, e):
+    def _restore_one(self, sid, e, files_dir=None):
         real = self._real(e["path"])
         if not e["existed"]:
             # 조치 전에는 없던 파일 → 조치로 생겼다면 제거
@@ -220,7 +220,7 @@ class SnapshotStore:
             return
         kind = e.get("kind")
         if kind == "file":
-            src = self.root / sid / "files" / e["backup"]
+            src = (files_dir or self.root / sid / "files") / e["backup"]
             if os.path.islink(real):
                 os.unlink(real)              # 링크를 따라 쓰지 않는다
             tmp = real.with_name(f".{real.name}.isms-restore")
@@ -238,6 +238,81 @@ class SnapshotStore:
             os.chmod(real, e["mode"])
         else:
             raise OSError("백업되지 않은 대상이라 복구할 수 없습니다(용량 초과 등)")
+
+    # ---------- 항목별 체크포인트 (조치 중 실패한 항목만 되돌리기 위한 임시 백업) ----------
+    # 조치 전 스냅샷(create)은 '조치 전 전체' 상태라서, 같은 파일을 쓰는 항목 중 뒤 항목이 실패했을 때
+    # 그 스냅샷으로 되돌리면 앞 항목이 이미 성공시킨 수정까지 지워진다. 그래서 항목을 조치하기 직전의
+    # 상태를 따로 저장해 두고, 그 항목이 실패하면 그 시점으로만 되돌린다. 항목이 끝나면 곧바로 지운다.
+    # 사용자가 보는 스냅샷 목록(list)과 보관 개수(prune)에는 들어가지 않는다.
+    def _cp_root(self):
+        return ensure_private_dir(self.data_dir / "checkpoints")
+
+    def cleanup_checkpoints(self):
+        """비정상 종료로 남은 임시 체크포인트를 지운다. 엔진 잠금을 잡은 상태에서만 부른다."""
+        root = self.data_dir / "checkpoints"
+        n = 0
+        if root.is_dir() and not root.is_symlink():
+            for d in root.iterdir():
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
+        return n
+
+    def checkpoint(self, item_id, paths, services=()):
+        """항목을 조치하기 직전의 파일·서비스 상태를 임시로 저장하고 체크포인트를 돌려준다.
+        paths: 이 항목이 바꿀 파일 경로 목록, services: [(유닛, 부팅상태, 동작상태)] (조회에 실패하면 이 값을 쓴다)."""
+        base = ensure_private_dir(self._cp_root() / f"{item_id}-{os.getpid()}-{now_stamp()}")
+        try:
+            files_dir = ensure_private_dir(base / "files")
+            entries = []
+            for p in dict.fromkeys(paths):
+                e = self._record(p, files_dir, len(entries))
+                entries.append(e)
+            svc = []
+            for unit, en0, ac0 in services:
+                en, ac = self._service_state(unit, en0, ac0)
+                svc.append({"unit": unit, "enabled": en, "active": ac})
+        except BaseException:
+            shutil.rmtree(base, ignore_errors=True)
+            raise
+        return {"item": item_id, "dir": base, "files_dir": files_dir, "entries": entries, "services": svc}
+
+    def _service_state(self, unit, en0, ac0):
+        """서비스의 현재 부팅 설정·동작 상태. 조회 결과가 이상하면 조치 전에 구한 값을 쓴다."""
+        from .runner import _STATE_RE
+        try:
+            en = self._sc("is-enabled", unit).stdout.strip().splitlines()[0:1]
+            ac = self._sc("is-active", unit).stdout.strip().splitlines()[0:1]
+        except (OSError, subprocess.SubprocessError):
+            return en0, ac0
+        en = en[0] if en and _STATE_RE.match(en[0]) else en0
+        ac = ac[0] if ac and _STATE_RE.match(ac[0]) else ac0
+        return en, ac
+
+    def rollback(self, cp):
+        """체크포인트 시점으로 되돌린다. {ok:[...], fail:[(경로, 사유)]} (restore 와 같은 형식)."""
+        ok, fail = [], []
+        for e in cp["entries"]:
+            try:
+                if e.get("kind") == "file":
+                    b = cp["files_dir"] / e["backup"]
+                    if not b.is_file() or _sha256(b) != e["sha256"]:
+                        raise OSError("백업 파일이 손상되었거나 없습니다")
+                self._restore_one(None, e, files_dir=cp["files_dir"])
+                ok.append(e["path"])
+            except OSError as ex:
+                fail.append((e["path"], str(ex)))
+        self._relabel(ok)
+        for sv in cp["services"]:
+            try:
+                self._restore_service(sv)
+                ok.append(f"service:{sv['unit']}")
+            except (OSError, subprocess.SubprocessError, ValueError) as ex:
+                fail.append((f"service:{sv['unit']}", str(ex)))
+        audit(self.data_dir, "checkpoint_rollback", item=cp["item"], ok=len(ok), fail=len(fail))
+        return {"ok": ok, "fail": fail}
+
+    def discard(self, cp):
+        shutil.rmtree(cp["dir"], ignore_errors=True)
 
     # ---------- 정리 ----------
     def prune(self, keep=KEEP_DEFAULT):

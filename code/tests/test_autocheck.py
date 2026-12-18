@@ -150,6 +150,85 @@ def test_due_logic_and_scheduled_entry(env, monkeypatch):
     assert ac.status(eng.data_dir)["period_days"] == 7
 
 
+IDS = ["F-01", "F-02", "F-03", "G-01"]
+
+
+def turn_on(eng, days=7):
+    """스케줄러 없이 설정 파일만 '켜짐' 으로 만든다(run_scheduled 의 주기 판단을 시험하기 위해)."""
+    from isms.util import atomic_write_json
+    atomic_write_json(eng.data_dir / ac.CONF_FILE, {"enabled": True, "period_days": days, "time": "02:00", "scheduler": "systemd"})
+
+
+def sched(eng, tmp, now, **kw):
+    return ac.run_scheduled(eng, now=now, base=tmp / "isms-autocheck", ids=IDS, **kw)
+
+
+def test_scheduled_run_takes_whole_lock_without_deadlocking_itself(env):
+    """run_scheduled 가 잠금을 잡은 채로 run_autocheck 를 부르므로, 안쪽에서 다시 잡으려다 자기 자신과 충돌하면 안 된다."""
+    eng, scripts, target, tmp = prep(env)
+    turn_on(eng)
+    r = sched(eng, tmp, T0)
+    assert r["status"] == "ran" and (tmp / "isms-autocheck" / r["name"] / "results.json").is_file()
+    assert sched(eng, tmp, T0 + timedelta(minutes=1))["status"] == "not_due"      # 방금 기록이 남았으므로 바로 건너뜀
+    with eng.exclusive():                                                          # 다른 작업이 잡고 있으면 점검하지 않는다
+        with pytest.raises(EngineBusy):
+            sched(eng, tmp, T0 + timedelta(days=8))
+
+
+def test_scheduled_run_holds_lock_until_state_is_written(env, monkeypatch):
+    """점검이 끝난 뒤 결과를 쓰고 마지막 실행 시각을 기록하는 동안에도 잠금이 유지되어, 그 틈에 시작한 두 번째 실행이 들어오지 못한다.
+    (V26 까지는 잠금이 scan 동안만 잡혀서 그 틈에 두 번째 실행이 통과했다)"""
+    eng, scripts, target, tmp = prep(env)
+    turn_on(eng)
+    seen = {"n": 0}
+
+    def fake(engine, now=None, **kw):
+        seen["n"] += 1
+        if seen["n"] == 1:                                  # 첫 실행이 결과를 쓰는 중에 두 번째 실행이 시작됨
+            try:
+                ac.run_scheduled(engine, force=True, now=now)
+                seen["second"] = "ran"
+            except EngineBusy:
+                seen["second"] = "busy"
+        return {"name": "n", "dir": tmp, "counts": {}, "changes": [], "status": ""}
+
+    monkeypatch.setattr(ac, "run_autocheck", fake)
+    assert ac.run_scheduled(eng, now=T0)["status"] == "ran"
+    assert seen["second"] == "busy" and seen["n"] == 1
+    assert ac.load_state(eng.data_dir)["last_run"].startswith("2026-12-04")
+
+
+def test_clock_rewound_is_detected_runs_now_and_rebases(env):
+    """시계를 마지막 점검보다 과거로 되돌리면 조용히 건너뛰지 않고 바로 점검한 뒤 기준 날짜를 다시 잡는다."""
+    eng, scripts, target, tmp = prep(env)
+    turn_on(eng)
+    r1 = sched(eng, tmp, T0)
+    assert r1["status"] == "ran" and "clock_warning" not in r1
+    st = ac.load_state(eng.data_dir)
+    past = T0 - timedelta(days=20)
+    assert ac.clock_rewound(st, past.date()) == T0.date()
+    assert ac.is_due(ac.load_conf(eng.data_dir), st, past.date()) is True        # V26 은 음수 일수라 False 였다
+    r2 = sched(eng, tmp, past)
+    assert r2["status"] == "ran" and "2026-11-14" in r2["clock_warning"] and "2026-12-04" in r2["clock_warning"]
+    assert ac.load_state(eng.data_dir)["last_run"].startswith("2026-11-14")      # 기준 날짜가 현재 시계로 다시 잡힘
+    assert sched(eng, tmp, past + timedelta(days=3))["status"] == "not_due"      # 이후에는 정상 주기
+    r3 = sched(eng, tmp, past + timedelta(days=7))
+    assert r3["status"] == "ran" and "clock_warning" not in r3
+    assert "autocheck_clock_rewound" in (eng.data_dir / "audit.log").read_text(encoding="utf-8")     # 감사 기록에도 남음
+
+
+def test_status_flags_last_run_in_the_future(env):
+    eng, scripts, target, tmp = prep(env)
+    from isms.util import atomic_write_json
+    turn_on(eng)
+    future = (datetime.now() + timedelta(days=30)).isoformat(timespec="seconds")
+    atomic_write_json(eng.data_dir / ac.STATE_FILE, {"last_run": future, "last_name": "x", "last_dir": "/x"})
+    st = ac.status(eng.data_dir)
+    assert st["clock_warning"] and "과거" in st["clock_warning"] and "시계" in st["next"]
+    atomic_write_json(eng.data_dir / ac.STATE_FILE, {"last_run": datetime.now().isoformat(timespec="seconds"), "last_name": "x", "last_dir": "/x"})
+    assert ac.status(eng.data_dir)["clock_warning"] is None
+
+
 def test_enable_systemd_writes_units_and_disable_removes(tmp_path):
     cmds = []
     run = lambda c, **k: cmds.append(c) or subprocess.CompletedProcess(c, 0, "", "")      # noqa: E731

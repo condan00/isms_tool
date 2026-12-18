@@ -9,6 +9,7 @@ main.py ─ isms/engine.py ─ runner.py ─ scripts/items/U-xx.sh   (점검·�
    │          └ report.py     JSON·HTML·TXT·CSV·XLSX 출력
    ├ accepted.py   선택(?)·수동(X) 항목 저장(저장 당시와 같으면 양호(저장), 달라지면 다시 취약)
    ├ autocheck.py  주기 자동 점검(스케줄 등록, isms-autocheck 저장, history.txt, 이전 상태와 비교, 결과에서 조치)
+   ├ execenv.py    스케줄러가 도구를 실행할 수 있게 SELinux 라벨(bin_t)·noexec 마운트 확인(Rocky/RHEL)
    └ tui.py (questionary + rich)
 os_info.py + scripts/detect_os.sh   실행 시작 시 OS 판별 → 지원 수준·조치 허용 여부 결정
 ```
@@ -17,7 +18,7 @@ os_info.py + scripts/detect_os.sh   실행 시작 시 OS 판별 → 지원 수�
 ```
 sudo python3 main.py                                   # 대화형 TUI
 sudo python3 main.py --scan-only --severity 상 --format html,json --scope vuln
-sudo python3 main.py --fix --ids U-16,U-18 --yes       # 비대화형 조치(U-01,02,03,06은 --allow-risky 필요)
+sudo python3 main.py --fix --ids U-16,U-18 --yes       # 비대화형 조치(U-01,02,03,06은 --allow-risky 필요). --ids 로 지정한 항목은 선택(?) 항목도 조치
 sudo python3 main.py --list-snapshots
 sudo python3 main.py --restore 20261113-101500 --yes
 sudo python3 main.py --autocheck-enable 30 --autocheck-time 02:00   # 7/15/30/90일 주기, 매일 시작 시각(비우면 02:00). 점검만(systemd timer 또는 cron)
@@ -32,7 +33,7 @@ sudo python3 main.py --autocheck-show / --autocheck-history / --autocheck-fix --
 
 ## 안전장치
 - 지원 OS(`rocky9`, `ubuntu24`, `ubuntu26`)가 아니면 점검만 허용. 항목별 `fix_supported_os` 에 있는 OS 에서만 조치.
-- 조치 직전 재점검 → 취약일 때만 조치 → 스냅샷 → 조치 → 재점검. 실패하면 해당 항목 파일 자동 원복.
+- 조치 직전 재점검 → 취약일 때만 조치 → 스냅샷 → 항목마다 (직전 상태 임시 저장 → 조치 → 재점검). 실패하면 그 항목이 바꾼 파일·서비스만 직전 상태로 자동 원복(앞 항목의 성공한 수정은 유지).
 - 스크립트 경로 신뢰 검사(root 소유, 그룹/기타 쓰기 불가, 심볼릭 링크 불가). 개발 중에만 `ISMS_ALLOW_UNTRUSTED=1`.
 - 결과 파일 0600, 덮어쓰기 없음, 민감 값 마스킹, HTML 이스케이프, CSV/XLSX 수식 주입 방지.
 

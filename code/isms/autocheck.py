@@ -10,10 +10,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
-from . import guidefiles
+from . import execenv, guidefiles
 from .util import (app_dir, as_user, atomic_write_json, audit, make_run_dir, mask_text, now_iso,
                    sudo_user, write_files)
 
@@ -178,11 +180,12 @@ def autocheck_bases():
     return out
 
 
-def run_autocheck(engine, base=None, stamp=None, now=None, ids=None, progress=None):
-    """점검 → isms-autocheck/<시각>/ 저장 → history.txt 한 줄 추가 → 비교 기준 갱신. 시스템은 바꾸지 않는다."""
+def run_autocheck(engine, base=None, stamp=None, now=None, ids=None, progress=None, locked=False):
+    """점검 → isms-autocheck/<시각>/ 저장 → history.txt 한 줄 추가 → 비교 기준 갱신. 시스템은 바꾸지 않는다.
+    locked=True 는 호출자(run_scheduled)가 이미 엔진 잠금을 잡고 있다는 뜻이다."""
     now = now or datetime.now()
     ids = ids or list(engine.order)                    # 전체 파일 검색 항목(U-15,23,25,26)도 항상 포함한다
-    with engine.exclusive():                            # 조치·복구와 동시에 돌지 않게 한다(EngineBusy)
+    with (nullcontext() if locked else engine.exclusive()):      # 조치·복구와 동시에 돌지 않게 한다(EngineBusy)
         results = engine.scan(ids, progress=progress)
     rows = compact(engine, results)
     counts = count_cats(rows)
@@ -314,7 +317,7 @@ def record_fix(engine, run, after, ok, bad, now):
 # ------------------------------------------------------------------ 주기·스케줄
 def load_conf(data_dir):
     p = Path(data_dir) / CONF_FILE
-    base = {"enabled": False, "period_days": None, "time": DEFAULT_TIME, "scheduler": None}
+    base = {"enabled": False, "period_days": None, "time": DEFAULT_TIME, "scheduler": None, "selinux": None}
     try:
         base.update(json.loads(p.read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -329,20 +332,42 @@ def load_state(data_dir):
         return {}
 
 
-def is_due(conf, state, today=None):
-    """마지막 점검 날짜로부터 주기(일)가 지났으면 True. 타이머가 하루 한 번 깨우므로 날짜 단위로 센다."""
+def clock_rewound(state, today=None):
+    """오늘 날짜가 마지막 점검 기록보다 과거이면 그 기록 날짜(시계를 되돌렸거나 기록이 미래인 경우), 아니면 None."""
     today = today or datetime.now().date()
     if not state.get("last_run"):
+        return None
+    try:
+        last = datetime.fromisoformat(state["last_run"]).date()
+    except ValueError:
+        return None
+    return last if today < last else None
+
+
+def is_due(conf, state, today=None):
+    """마지막 점검 날짜로부터 주기(일)가 지났으면 True. 타이머가 하루 한 번 깨우므로 날짜 단위로 센다.
+    시계가 마지막 점검보다 과거로 돌아가 있으면(계산하면 음수) 기준을 믿을 수 없으므로 바로 점검한다."""
+    today = today or datetime.now().date()
+    if not state.get("last_run"):
+        return True
+    if clock_rewound(state, today):
         return True
     last = datetime.fromisoformat(state["last_run"]).date()
     return (today - last).days >= int(conf.get("period_days") or 0)
 
 
-def next_due(conf, state):
+def clock_warning_text(last, today):
+    return (f"시스템 시계({today.isoformat()})가 마지막 점검 기록({last.isoformat()})보다 과거입니다. "
+            "시계가 되돌려졌거나 잘못 설정되었을 수 있습니다. 이번에 바로 점검하고 기준 날짜를 현재로 다시 잡았습니다.")
+
+
+def next_due(conf, state, today=None):
     if not conf.get("enabled"):
         return None
     if not state.get("last_run"):
         return "다음 타이머 실행 시(첫 점검)"
+    if clock_rewound(state, today):
+        return "다음 타이머 실행 시(시스템 시계가 마지막 점검 기록보다 과거)"
     from datetime import timedelta
     return (datetime.fromisoformat(state["last_run"]).date() + timedelta(days=int(conf["period_days"]))).isoformat()
 
@@ -350,16 +375,23 @@ def next_due(conf, state):
 def run_scheduled(engine, force=False, now=None, **kw):
     """타이머(하루 1회)가 부르는 진입점. 켜져 있고 주기가 지났을 때만 점검한다. force 는 지금 바로 한 번 실행한다."""
     now = now or datetime.now()
-    conf, state = load_conf(engine.data_dir), load_state(engine.data_dir)
-    if not force:
-        if not conf.get("enabled"):
-            return {"status": "disabled"}
-        if not is_due(conf, state, now.date()):
-            return {"status": "not_due", "next": next_due(conf, state)}
-    res = run_autocheck(engine, now=now, **kw)
-    atomic_write_json(Path(engine.data_dir) / STATE_FILE,
-                      {"last_run": now.isoformat(timespec="seconds"), "last_name": res["name"], "last_dir": str(res["dir"])})
+    # 주기 확인 → 점검 → 마지막 실행 기록까지 하나의 잠금으로 묶는다. 잠금을 잡은 뒤에 기록을 읽으므로,
+    # 먼저 도는 실행이 끝나기 전에 시작한 두 번째 실행은 EngineBusy 로 멈추거나, 기다렸다면 갱신된 기록을 보고 건너뛴다.
+    with engine.exclusive():
+        conf, state = load_conf(engine.data_dir), load_state(engine.data_dir)
+        rewound = clock_rewound(state, now.date())
+        if not force:
+            if not conf.get("enabled"):
+                return {"status": "disabled"}
+            if not is_due(conf, state, now.date()):
+                return {"status": "not_due", "next": next_due(conf, state, now.date())}
+        res = run_autocheck(engine, now=now, locked=True, **kw)
+        atomic_write_json(Path(engine.data_dir) / STATE_FILE,
+                          {"last_run": now.isoformat(timespec="seconds"), "last_name": res["name"], "last_dir": str(res["dir"])})
     res["status"] = "ran"
+    if rewound:
+        res["clock_warning"] = clock_warning_text(rewound, now.date())
+        audit(engine.data_dir, "autocheck_clock_rewound", last=rewound.isoformat(), now=now.date().isoformat())
     return res
 
 
@@ -411,27 +443,45 @@ def have_systemd():
 
 def enable(data_dir, period, argv, run=subprocess.run, systemd_dir="/etc/systemd/system", cron_dir="/etc/cron.d",
            use_systemd=None, time=None):
-    """주기와 실행 시각(HH:MM, 비우면 02:00)을 정하고 스케줄을 등록한다. 등록에 실패하면 설정도 켜지 않는다."""
+    """주기와 실행 시각(HH:MM, 비우면 02:00)을 정하고 스케줄을 등록한다. 등록에 실패하면 설정도 켜지 않는다.
+    SELinux 가 켜져 있으면 스케줄러가 도구를 실행할 수 있게 도구 파일 라벨을 먼저 바꾼다(끌 때 되돌린다).
+    반환값의 "warnings" 는 저장하지 않는 안내 문구다."""
     if period not in PERIODS:
         raise AutocheckError(f"주기는 {', '.join(map(str, PERIODS))}일 중 하나여야 합니다")
     time = parse_time(time)
     use_systemd = have_systemd() if use_systemd is None else use_systemd
-    if use_systemd:
-        service, timer = unit_files(argv, time)
-        _put(Path(systemd_dir) / f"{UNIT}.service", service)
-        _put(Path(systemd_dir) / f"{UNIT}.timer", timer)
-        for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", f"{UNIT}.timer"]):
-            r = run(cmd, capture_output=True, text=True)
-            if r.returncode != 0:
-                raise AutocheckError(f"{' '.join(cmd)} 실패: {(r.stderr or r.stdout or '').strip()}")
-        sched = "systemd"
-    else:
-        _put(Path(cron_dir) / UNIT, cron_line(argv, time))
-        sched = "cron"
+    prev = load_conf(data_dir).get("selinux")
+    try:
+        record, warns = execenv.prepare(argv, previous=prev, run=run)
+    except execenv.ExecEnvError as e:
+        raise AutocheckError(f"SELinux 라벨을 준비하지 못해 자동 점검을 켜지 않았습니다: {e}") from e
+    warns = warns + execenv.mount_warnings(argv)
+    try:
+        if use_systemd:
+            service, timer = unit_files(argv, time)
+            _put(Path(systemd_dir) / f"{UNIT}.service", service)
+            _put(Path(systemd_dir) / f"{UNIT}.timer", timer)
+            for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", f"{UNIT}.timer"]):
+                r = run(cmd, capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise AutocheckError(f"{' '.join(cmd)} 실패: {(r.stderr or r.stdout or '').strip()}")
+            sched = "systemd"
+        else:
+            _put(Path(cron_dir) / UNIT, cron_line(argv, time))
+            sched = "cron"
+    except Exception:
+        old = {i["path"] for i in (prev or {}).get("items", [])}
+        execenv.restore({"items": [i for i in (record or {}).get("items", []) if i["path"] not in old]}, run=run)
+        raise
     atomic_write_json(Path(data_dir) / CONF_FILE, {"enabled": True, "period_days": period, "time": time,
-                                                  "scheduler": sched, "set": now_iso()})
+                                                  "scheduler": sched, "selinux": record, "set": now_iso()})
     audit(data_dir, "autocheck_enable", period=period, time=time, scheduler=sched)
-    return load_conf(data_dir)
+    if record:
+        audit(data_dir, "autocheck_selinux_label", label=record["type"], paths=[i["path"] for i in record["items"]],
+              mode=sorted({i["mode"] for i in record["items"]}))
+    conf = load_conf(data_dir)
+    conf["warnings"] = warns
+    return conf
 
 
 def disable(data_dir, run=subprocess.run, systemd_dir="/etc/systemd/system", cron_dir="/etc/cron.d"):
@@ -448,17 +498,30 @@ def disable(data_dir, run=subprocess.run, systemd_dir="/etc/systemd/system", cro
         (Path(cron_dir) / UNIT).unlink()
     except FileNotFoundError:
         pass
+    errs = execenv.restore(conf.get("selinux"), run=run)           # 켤 때 바꾼 SELinux 라벨을 원래대로
     atomic_write_json(Path(data_dir) / CONF_FILE, {"enabled": False, "period_days": conf.get("period_days"),
-                                                  "time": conf.get("time"), "scheduler": None, "set": now_iso()})
-    audit(data_dir, "autocheck_disable")
-    return load_conf(data_dir)
+                                                  "time": conf.get("time"), "scheduler": None, "selinux": None,
+                                                  "set": now_iso()})
+    audit(data_dir, "autocheck_disable", selinux_restored=len((conf.get("selinux") or {}).get("items", [])) - len(errs) if conf.get("selinux") else 0)
+    out = load_conf(data_dir)
+    out["warnings"] = errs
+    return out
 
 
 def status(data_dir):
     conf, state = load_conf(data_dir), load_state(data_dir)
+    rec = conf.get("selinux") or {}
     return {"enabled": bool(conf.get("enabled")), "period_days": conf.get("period_days"), "time": conf.get("time") or DEFAULT_TIME,
             "scheduler": conf.get("scheduler"), "last_run": state.get("last_run"), "last_name": state.get("last_name"),
-            "next": next_due(conf, state)}
+            "next": next_due(conf, state), "selinux_mode": execenv.selinux_mode(),
+            "clock_warning": (clock_warning_text(r, datetime.now().date()) if (r := clock_rewound(state)) else None),
+            "labeled": [i["path"] for i in rec.get("items", [])]}
+
+
+def denials(run=subprocess.run):
+    """오늘 기록된, 이 도구와 관련된 SELinux 거부(AVC). 자동 점검이 안 돌 때 원인을 찾는 데 쓴다."""
+    names = ["isms"] + ([Path(sys.executable).name] if getattr(sys, "frozen", False) else [])
+    return execenv.recent_denials(names, run=run)
 
 
 def exec_argv(data_dir, default_data="/var/lib/isms-tool", main_file=None):

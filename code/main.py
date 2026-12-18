@@ -43,7 +43,7 @@ def parse_args(argv):
     p.add_argument("--format", default="", help="출력 형식(쉼표 구분): " + ",".join(REPORTERS) + f" (기본: {DEFAULT_FORMATS})")
     p.add_argument("--scope", default="all", choices=SCOPES, help="출력 범위: vuln(취약·수동점검) / good(성공) / all")
     p.add_argument("--fix-scope", default="required", choices=("required", "all", "groups"),
-                   help="조치 범위: required(엑셀 O 항목만, 기본) / all(O+?) / groups(--fix-groups 로 지정)")
+                   help="조치 범위: required(엑셀 O 항목만, 기본) / all(O+?) / groups(--fix-groups 로 지정). --ids 를 주면 지정한 항목만 조치")
     p.add_argument("--fix-groups", default="", help="분류(file,config,service). --fix-scope groups 와 함께 사용")
     p.add_argument("--with-optional", action="store_true", help="--fix-scope groups 에서 ? 항목도 조치")
     p.add_argument("--out", help="리포트 저장 기본 폴더(기본: isms 폴더 옆 isms-report). 안에 yy-mm-dd_hh-mm 폴더가 생깁니다")
@@ -122,12 +122,23 @@ def noninteractive(args, info, engine):
         if not args.yes:
             print("--fix 는 --yes 와 함께 써야 합니다.", file=sys.stderr)
             return 2
-        targets = engine.select_fixes(results, mode=args.fix_scope, groups=[g for g in args.fix_groups.split(",") if g],
-                                      with_optional=args.with_optional)
+        # --ids 로 항목을 직접 지정했으면 그 항목을 조치한다(--autocheck-fix 와 같은 규칙). 그렇지 않으면 --fix-scope 를 따른다.
+        want = [i for i in (args.ids or "").split(",") if i]
+        targets = engine.select_fixes(results, mode="ids" if want else args.fix_scope,
+                                      groups=[g for g in args.fix_groups.split(",") if g],
+                                      with_optional=args.with_optional, ids=want)
+        rmap = {r["id"]: r for r in results}
+        if want:
+            miss = [f"{i}({messages.t('st_' + rmap[i]['state']) if i in rmap else '없는 항목'})" for i in want if i not in targets]
+            if miss:
+                print(f"[안내] 조치하지 않은 항목: {', '.join(miss)} — 취약이 아니거나 이 OS 에서 조치할 수 없는 항목입니다", file=sys.stderr)
         risky = RISKY & set(targets)
         if risky and not args.allow_risky:
             print(f"로그인에 영향을 줄 수 있는 항목은 건너뜁니다: {','.join(sorted(risky))} (--allow-risky 로 허용)", file=sys.stderr)
             targets = [i for i in targets if i not in risky]
+        if not targets and not want:
+            print("[안내] 조치할 항목이 없습니다 (취약 항목이 없거나 --fix-scope 범위 밖입니다. 선택(?) 항목은 --fix-scope all 또는 --ids 로 지정)",
+                  file=sys.stderr)
         if targets:
             after, sid = engine.apply(targets)
             rows = engine.recheck(after, results)        # 조치 후 재점검: 조치를 했으면 항상 실행
@@ -175,6 +186,13 @@ def autocheck_cmd(args, info, engine):
         print(f"자동 점검을 켰습니다: {conf['period_days']}일마다 {conf['time']} ({conf['scheduler']}). 점검만 하며 시스템은 바꾸지 않습니다.")
         print(f"결과 위치: {Path(autocheck.autocheck_bases()[0])}  (history.txt, 날짜별 폴더)")
         print("지금 한 번 확인하려면: --autocheck-run --force")
+        sel = conf.get("selinux")
+        if sel:
+            print(f"[SELinux] 스케줄러가 실행할 수 있게 도구 파일 {len(sel['items'])}곳의 라벨을 {sel['type']} 로 바꿨습니다. "
+                  "--autocheck-disable 하면 원래대로 되돌립니다.")
+            print("          스케줄러로 실제로 도는지 확인: sudo systemctl start isms-autocheck.service  →  --autocheck-status")
+        for w in conf.get("warnings") or []:
+            print(f"[주의] {w}", file=sys.stderr)
         return 0
     if args.autocheck_accept_show:
         sv = engine.accepted()
@@ -214,14 +232,22 @@ def autocheck_cmd(args, info, engine):
             print(f"저장하지 못한 항목(필수 항목이거나 지금 양호/해당없음): {','.join(skipped)}", file=sys.stderr)
         return 0
     if args.autocheck_disable:
-        ac.disable(args.data_dir)
+        conf = ac.disable(args.data_dir)
         print("자동 점검을 껐습니다. 기존 결과는 그대로 남겨 둡니다.")
+        for w in conf.get("warnings") or []:
+            print(f"[주의] {w}", file=sys.stderr)
         return 0
     if args.autocheck_status:
         s = ac.status(args.data_dir)
         print(f"자동 점검: {'켜짐' if s['enabled'] else '꺼짐'}" + (f" · {s['period_days']}일 주기 · 매일 {s['time']} · {s['scheduler']}" if s["enabled"] else ""))
         print(f"마지막 점검: {s['last_run'] or '없음'}" + (f" ({s['last_name']})" if s["last_name"] else ""))
         s["next"] and print(f"다음 점검: {s['next']}")
+        s.get("clock_warning") and print(f"[주의] {s['clock_warning']}", file=sys.stderr)
+        if s["selinux_mode"]:
+            print(f"SELinux: {s['selinux_mode']}" + (f" · 도구 파일 {len(s['labeled'])}곳에 bin_t 라벨 적용 중" if s["labeled"] else ""))
+            if s["enabled"]:
+                for ln in ac.denials():
+                    print(f"[SELinux 거부] {ln}", file=sys.stderr)
         return 0
     if args.autocheck_run:
         res = ac.run_scheduled(engine, force=args.force)
@@ -235,6 +261,7 @@ def autocheck_cmd(args, info, engine):
             print("비교: " + ("첫 점검(비교 기준 없음)" if res["first"] else f"변경 {len(res['changes'])}건" + (
                 f" (악화 {sum(1 for x in res['changes'] if x['dir'] == '악화')})" if res["changes"] else "")))
             res["note"] and print(f"[안내] {res['note']}", file=sys.stderr)
+            res.get("clock_warning") and print(f"[주의] {res['clock_warning']}", file=sys.stderr)
             print(f"저장: {res['dir']}  ·  이력: {res['history']}")
         return 0
     if args.autocheck_history:

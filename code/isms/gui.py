@@ -837,16 +837,24 @@ class App:
             except (autocheck.AutocheckError, OSError) as e:
                 self.error_box("자동 점검을 켜지 못했습니다", str(e))
                 return
-            self.info_box("자동 점검", f"{var.get()}일 주기, 매일 {conf['time']} 에 켰습니다. 점검만 하며 시스템은 바꾸지 않습니다.")
+            extra = ""
+            if conf.get("selinux"):
+                extra += (f"\n\nSELinux 때문에 스케줄러가 도구를 못 여는 일을 막으려고 도구 파일 {len(conf['selinux']['items'])}곳의 "
+                          f"라벨을 {conf['selinux']['type']} 로 바꿨습니다. 자동 점검을 끄면 원래대로 되돌립니다.")
+            if conf.get("warnings"):
+                extra += "\n\n[주의]\n" + "\n".join(conf["warnings"])
+            self.info_box("자동 점검", f"{var.get()}일 주기, 매일 {conf['time']} 에 켰습니다. 점검만 하며 시스템은 바꾸지 않습니다." + extra)
             self.show_autocheck()
 
         def disable():
             if self.ask("자동 점검 끄기", "자동 점검을 끌까요? 지금까지의 결과는 그대로 남습니다."):
                 try:
-                    autocheck.disable(eng.data_dir)
+                    conf = autocheck.disable(eng.data_dir)
                 except OSError as e:
                     self.error_box("끌 수 없습니다", str(e))
                     return
+                if conf.get("warnings"):
+                    self.info_box("자동 점검", "껐지만 확인할 것이 있습니다.\n" + "\n".join(conf["warnings"]))
                 self.show_autocheck()
 
         def now():

@@ -369,9 +369,16 @@ def autocheck_flow(engine, info):
                 main_file = _P(__file__).resolve().parents[1] / "main.py"
                 conf = autocheck.enable(engine.data_dir, p, autocheck.exec_argv(engine.data_dir, "/var/lib/isms-tool", main_file), time=when)
                 console.print(f"{p}일 주기, 매일 {conf['time']} 에 켰습니다. 점검만 하며 시스템은 바꾸지 않습니다. 결과: {autocheck.autocheck_bases()[0]}")
+                if conf.get("selinux"):
+                    console.print(f"[SELinux] 스케줄러가 실행할 수 있게 도구 파일 {len(conf['selinux']['items'])}곳의 라벨을 "
+                                  f"{conf['selinux']['type']} 로 바꿨습니다. 끄면 원래대로 되돌립니다.", markup=False)
+                for w in conf.get("warnings") or []:
+                    console.print(f"[주의] {w}", markup=False)
             elif act == "disable":
-                autocheck.disable(engine.data_dir)
+                conf = autocheck.disable(engine.data_dir)
                 console.print("자동 점검을 껐습니다. 기존 결과는 남겨 둡니다.")
+                for w in conf.get("warnings") or []:
+                    console.print(f"[주의] {w}", markup=False)
             elif act == "accept":
                 accept_flow(engine)
             elif act == "now":
